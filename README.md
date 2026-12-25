@@ -31,16 +31,21 @@ sudo dnf install ./triphylite-*.rpm
 
 The RPM recommends optional runtime tools, so it installs cleanly even if some of them are not yet present.
 
-### From Source
+### From Source (Universal)
 
-Requires a recent Rust toolchain (Rust 2024 edition) and the usual Iced build dependencies on Fedora:
+Requires a recent Rust toolchain (Rust 2024 edition) and the usual Iced build dependencies
+
+**on Fedora:**
 
 ```bash
 sudo dnf install gcc pkgconf-pkg-config libxkbcommon-devel wayland-devel \
   libX11-devel libXcursor-devel libXrandr-devel libXi-devel \
   mesa-libEGL-devel mesa-libGL-devel fontconfig-devel
 ```
-
+**on Ubuntu:**
+˙˙˙bash
+NOT UPDATED YET
+˙˙˙
 Then build and install for your user:
 
 ```bash
@@ -70,7 +75,7 @@ sudo dnf install aria2 yt-dlp flatpak
 
 ## Notice
 
-This app was developed via help of AI expect errors.
+This app was developed via help of AI.
 
 ## Security Note
 
