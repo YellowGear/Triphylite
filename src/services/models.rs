@@ -125,6 +125,44 @@ pub struct DownloadItem {
     pub status: DownloadStatus,
 }
 
+/// Curated Flathub collection tabs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FlathubCollection {
+    #[default]
+    Popular,
+    Trending,
+    RecentlyUpdated,
+}
+
+impl FlathubCollection {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Popular => "Popular",
+            Self::Trending => "Trending",
+            Self::RecentlyUpdated => "Updated",
+        }
+    }
+
+    pub const fn endpoint(self) -> &'static str {
+        match self {
+            Self::Popular => "https://flathub.org/api/v2/collection/popular?page=1&per_page=24",
+            Self::Trending => "https://flathub.org/api/v2/collection/trending?page=1&per_page=24",
+            Self::RecentlyUpdated => {
+                "https://flathub.org/api/v2/collection/recently-updated?page=1&per_page=24"
+            }
+        }
+    }
+}
+
+/// An application returned by the Flathub API v2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlathubApp {
+    pub app_id: String,
+    pub name: String,
+    pub summary: String,
+    pub icon: String,
+}
+
 /// Reboot recommendation status reported by `dnf5 needs-restarting --json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RebootStatus {

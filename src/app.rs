@@ -4,12 +4,13 @@ use iced::widget::{button, column, container, row, text, Space, Stack};
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 
 use crate::core::config::AppConfig;
-use crate::core::distro::ToolAvailability;
+use crate::core::distro::{SystemInfo, ToolAvailability};
 use crate::core::paths::AppPaths;
 use crate::core::runner::{self, CommandSpec, LogStream, RunnerEvent};
 use crate::services::dnf::{self, DnfEvent};
 use crate::services::downloads::{self, DownloadEvent};
 use crate::services::flatpak::{self, FlatpakEvent};
+use crate::services::flathub::{self, FlathubEvent};
 use crate::services::models::{
     DownloadEngine, DownloadItem, DownloadStatus, FlatpakFilter, UpdateSource,
 };
@@ -17,11 +18,12 @@ use crate::services::repos::{self, ReposEvent};
 use crate::services::updates::{self, UpdateEvent};
 use crate::theme::engine::{self, ResolvedColors};
 use crate::theme::ThemeConfig;
-use crate::ui::activity_bar::{self, ActivityStatus};
+use crate::ui::activity_bar::{self, ActivityProgress, ActivityStatus};
 use crate::ui::auth_modal::{self, PendingAction, PendingAuth};
 use crate::ui::dnf_view::{self, DnfState};
 use crate::ui::downloads_view::{self, DownloadsState};
 use crate::ui::flatpak_view::{self, FlatpakState};
+use crate::ui::flathub_view::{self, FlathubState};
 use crate::ui::log_drawer::{self, LogEntry};
 use crate::ui::reboot_banner;
 use crate::ui::repos_view::{self, ReposState};
@@ -42,6 +44,7 @@ pub struct App {
     settings_state: SettingsState,
     updates_state: UpdatesState,
     flatpak_state: FlatpakState,
+    flathub_state: FlathubState,
     dnf_state: DnfState,
     downloads_state: DownloadsState,
     repos_state: ReposState,
@@ -49,7 +52,10 @@ pub struct App {
     last_auth_request: Option<(PendingAction, String)>,
     active_update_streams: usize,
     activity_label: Option<String>,
-    activity_tick: u64,
+    last_activity_label: String,
+    activity_progress: ActivityProgress,
+    installed_expanded: bool,
+    system_info: SystemInfo,
 }
 
 /// Top-level UI and async events.
@@ -66,8 +72,11 @@ pub enum Message {
     Settings(settings_view::Message),
     Updates(updates_view::Message),
     UpdateOrchestrator(UpdateEvent),
+    Flathub(flathub_view::Message),
+    FlathubEvent(FlathubEvent),
     Flatpak(flatpak_view::Message),
     FlatpakEvent(FlatpakEvent),
+    ToggleInstalledGroup,
     Dnf(dnf_view::Message),
     DnfEvent(DnfEvent),
     Repos(repos_view::Message),
@@ -154,6 +163,7 @@ impl App {
         if !config.logs_enabled {
             logs.clear();
         }
+        let system_info = SystemInfo::detect(&tools);
 
         let app = Self {
             active_tab: NavTab::Updates,
@@ -167,6 +177,7 @@ impl App {
             settings_state,
             updates_state: UpdatesState::default(),
             flatpak_state: FlatpakState::default(),
+            flathub_state: FlathubState::default(),
             dnf_state: DnfState::default(),
             downloads_state: DownloadsState::default(),
             repos_state: ReposState::default(),
@@ -174,7 +185,10 @@ impl App {
             last_auth_request: None,
             active_update_streams: 0,
             activity_label: None,
-            activity_tick: 0,
+            last_activity_label: String::new(),
+            activity_progress: ActivityProgress::new(),
+            installed_expanded: true,
+            system_info,
         };
 
         (app, Task::none())
@@ -189,8 +203,9 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        if self.activity_status().is_some() {
-            iced::time::every(Duration::from_millis(60)).map(|_| Message::ActivityTick)
+        if self.activity_status().is_some() || !self.activity_progress.is_idle() {
+            iced::time::every(Duration::from_millis(activity_bar::TICK_MS))
+                .map(|_| Message::ActivityTick)
         } else {
             Subscription::none()
         }
@@ -203,6 +218,24 @@ impl App {
                     return Task::none();
                 }
                 self.active_tab = tab;
+                if tab == NavTab::Flathub {
+                    let mut tasks = Vec::new();
+                    if self.tools.flatpak.is_some()
+                        && !self.flatpak_state.apps_loaded
+                        && !self.flatpak_state.loading_installed
+                    {
+                        tasks.push(self.load_flatpak_installed(FlatpakFilter::Apps));
+                    }
+                    if !self.flathub_state.loaded && !self.flathub_state.loading {
+                        self.flathub_state.loading = true;
+                        self.flathub_state.error_message = None;
+                        tasks.push(Task::run(
+                            flathub::stream_collection(self.flathub_state.collection),
+                            Message::FlathubEvent,
+                        ));
+                    }
+                    return Task::batch(tasks);
+                }
                 if tab == NavTab::Flatpak
                     && self.tools.flatpak.is_some()
                     && !self.flatpak_state.apps_loaded
@@ -721,8 +754,14 @@ impl App {
                     Task::none()
                 }
             }
+            Message::Flathub(flathub_msg) => self.handle_flathub_message(flathub_msg),
+            Message::FlathubEvent(event) => self.handle_flathub_event(event),
             Message::Flatpak(flatpak_msg) => self.handle_flatpak_message(flatpak_msg),
             Message::FlatpakEvent(event) => self.handle_flatpak_event(event),
+            Message::ToggleInstalledGroup => {
+                self.installed_expanded = !self.installed_expanded;
+                Task::none()
+            }
             Message::Dnf(dnf_msg) => self.handle_dnf_message(dnf_msg),
             Message::DnfEvent(event) => self.handle_dnf_event(event),
             Message::Repos(repos_msg) => self.handle_repos_message(repos_msg),
@@ -730,7 +769,11 @@ impl App {
             Message::Downloads(downloads_msg) => self.handle_downloads_message(downloads_msg),
             Message::DownloadEvent(event) => self.handle_download_event(event),
             Message::ActivityTick => {
-                self.activity_tick = self.activity_tick.wrapping_add(1);
+                let running = self.activity_status();
+                if let Some(status) = &running {
+                    self.last_activity_label = status.label.clone();
+                }
+                self.activity_progress.tick(running.is_some());
                 Task::none()
             }
             Message::DismissRebootBanner => {
@@ -745,8 +788,11 @@ impl App {
             self.active_tab,
             self.tools.has_dnf5(),
             self.tools.flatpak.is_some(),
+            self.installed_expanded,
+            &self.system_info,
             &self.config.theme,
             Message::SelectTab,
+            || Message::ToggleInstalledGroup,
         );
 
         let main_pane = self.view_active_tab();
@@ -758,12 +804,25 @@ impl App {
             Message::DismissRebootBanner,
         );
 
-        let activity = self.activity_status();
+        let activity = self.activity_status().or_else(|| {
+            if self.activity_progress.is_idle() {
+                None
+            } else {
+                Some(ActivityStatus {
+                    label: if self.last_activity_label.is_empty() {
+                        "Finishing…".to_string()
+                    } else {
+                        self.last_activity_label.clone()
+                    },
+                    progress: None,
+                })
+            }
+        });
         let mut main_column = column![].width(Length::Fill).height(Length::Fill);
         if let Some(status) = activity {
             main_column = main_column.push(activity_bar::view(
                 status,
-                self.activity_tick,
+                &self.activity_progress,
                 &self.config.theme,
             ));
         }
@@ -818,6 +877,16 @@ impl App {
     }
 
     fn view_active_tab(&self) -> Element<'_, Message> {
+        if self.active_tab == NavTab::Flathub {
+            return flathub_view::view(
+                &self.flathub_state,
+                &self.tools,
+                &self.flatpak_state.installed_apps,
+                &self.config.theme,
+                Message::Flathub,
+            );
+        }
+
         if self.active_tab == NavTab::Settings {
             return settings_view::view(
                 &self.config.theme,
@@ -882,6 +951,7 @@ impl App {
                 "System, Flatpak, and Firmware updates",
                 "Scheduled for Phase 3 (batched pkexec orchestration & reboot banner).",
             ),
+            NavTab::Flathub => unreachable!("Flathub view handled above"),
             NavTab::Flatpak => unreachable!("Flatpak view handled above"),
             NavTab::Dnf => unreachable!("DNF view handled above"),
             NavTab::Repos => unreachable!("Repos view handled above"),
@@ -1192,6 +1262,7 @@ impl App {
             }
             FlatpakEvent::OperationFinished(result) => {
                 self.flatpak_state.operation_running = false;
+                self.flathub_state.operation_running = false;
                 self.activity_label = None;
                 match result {
                     Ok(()) => {
@@ -1642,7 +1713,7 @@ impl App {
             });
         }
 
-        if self.flatpak_state.operation_running {
+        if self.flatpak_state.operation_running || self.flathub_state.operation_running {
             return Some(ActivityStatus {
                 label: self
                     .activity_label
@@ -1662,7 +1733,11 @@ impl App {
             });
         }
 
-        let fallback_label = if self.flatpak_state.loading_installed {
+        let fallback_label = if self.flathub_state.loading {
+            Some("Loading Flathub apps…")
+        } else if self.flathub_state.searching {
+            Some("Searching Flathub…")
+        } else if self.flatpak_state.loading_installed {
             Some("Loading installed Flatpak packages…")
         } else if self.flatpak_state.searching {
             Some("Searching Flatpak remotes…")
@@ -1682,6 +1757,173 @@ impl App {
             label: label.to_string(),
             progress: None,
         })
+    }
+
+    fn handle_flathub_message(&mut self, message: flathub_view::Message) -> Task<Message> {
+        match message {
+            flathub_view::Message::SearchQueryChanged(value) => {
+                self.flathub_state.search_query = value;
+                self.flathub_state.error_message = None;
+                Task::none()
+            }
+            flathub_view::Message::SubmitSearch => {
+                if self.flathub_state.searching {
+                    return Task::none();
+                }
+                let query = self.flathub_state.search_query.trim().to_string();
+                if query.is_empty() {
+                    return Task::none();
+                }
+                self.flathub_state.search_mode = true;
+                self.flathub_state.searching = true;
+                self.flathub_state.search_results.clear();
+                self.flathub_state.error_message = None;
+                Task::run(
+                    flathub::stream_search(query),
+                    Message::FlathubEvent,
+                )
+            }
+            flathub_view::Message::SelectCollection(collection) => {
+                if self.flathub_state.loading
+                    && self.flathub_state.collection == collection
+                {
+                    return Task::none();
+                }
+                self.flathub_state.collection = collection;
+                self.flathub_state.search_mode = false;
+                self.flathub_state.searching = false;
+                self.flathub_state.error_message = None;
+                self.flathub_state.loading = true;
+                Task::run(
+                    flathub::stream_collection(collection),
+                    Message::FlathubEvent,
+                )
+            }
+            flathub_view::Message::Install { app_id } => {
+                if self.flathub_state.operation_running || self.tools.flatpak.is_none() {
+                    return Task::none();
+                }
+                self.flathub_state.operation_running = true;
+                self.flatpak_state.operation_running = true;
+                self.flathub_state.error_message = None;
+                self.activity_label = Some(format!("Installing {app_id}…"));
+                let logs_enabled = self.config.logs_enabled;
+                Task::run(
+                    flatpak::stream_install(
+                        app_id,
+                        "flathub".to_string(),
+                        FlatpakFilter::Apps,
+                        logs_enabled,
+                    ),
+                    Message::FlatpakEvent,
+                )
+            }
+            flathub_view::Message::Reinstall { app_id } => {
+                if self.flathub_state.operation_running || self.tools.flatpak.is_none() {
+                    return Task::none();
+                }
+                self.flathub_state.operation_running = true;
+                self.flatpak_state.operation_running = true;
+                self.flathub_state.error_message = None;
+                self.activity_label = Some(format!("Reinstalling {app_id}…"));
+                let logs_enabled = self.config.logs_enabled;
+                Task::run(
+                    flatpak::stream_reinstall(
+                        app_id,
+                        "flathub".to_string(),
+                        FlatpakFilter::Apps,
+                        logs_enabled,
+                    ),
+                    Message::FlatpakEvent,
+                )
+            }
+            flathub_view::Message::Uninstall { app_id } => {
+                if self.flathub_state.operation_running || self.tools.flatpak.is_none() {
+                    return Task::none();
+                }
+                self.flathub_state.operation_running = true;
+                self.flatpak_state.operation_running = true;
+                self.flathub_state.error_message = None;
+                self.activity_label = Some(format!("Uninstalling {app_id}…"));
+                let logs_enabled = self.config.logs_enabled;
+                Task::run(
+                    flatpak::stream_uninstall(app_id, FlatpakFilter::Apps, logs_enabled),
+                    Message::FlatpakEvent,
+                )
+            }
+        }
+    }
+
+    fn handle_flathub_event(&mut self, event: FlathubEvent) -> Task<Message> {
+        match event {
+            FlathubEvent::AppsLoaded { collection, result } => {
+                if collection != self.flathub_state.collection {
+                    return Task::none();
+                }
+                self.flathub_state.loading = false;
+                self.flathub_state.loaded = true;
+                match result {
+                    Ok(apps) => {
+                        self.flathub_state.apps = apps;
+                        self.flathub_state.error_message = None;
+                        return self.queue_flathub_icons();
+                    }
+                    Err(err) => {
+                        self.flathub_state.error_message = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            FlathubEvent::SearchDone(result) => {
+                self.flathub_state.searching = false;
+                match result {
+                    Ok(apps) => {
+                        self.flathub_state.search_results = apps;
+                        self.flathub_state.error_message = None;
+                        return self.queue_flathub_icons();
+                    }
+                    Err(err) => {
+                        self.flathub_state.search_results.clear();
+                        self.flathub_state.error_message = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            FlathubEvent::IconLoaded { app_id, handle } => {
+                self.flathub_state.pending_icons.remove(&app_id);
+                self.flathub_state.icons.insert(app_id, handle);
+                Task::none()
+            }
+            FlathubEvent::IconFailed { app_id } => {
+                self.flathub_state.pending_icons.remove(&app_id);
+                Task::none()
+            }
+        }
+    }
+
+    fn queue_flathub_icons(&mut self) -> Task<Message> {
+        let candidates: Vec<(String, String)> = self
+            .flathub_state
+            .apps
+            .iter()
+            .chain(self.flathub_state.search_results.iter())
+            .filter(|app| {
+                !app.icon.trim().is_empty()
+                    && !self.flathub_state.icons.contains_key(&app.app_id)
+                    && !self.flathub_state.pending_icons.contains(&app.app_id)
+            })
+            .map(|app| (app.app_id.clone(), app.icon.clone()))
+            .collect();
+
+        let mut tasks = Vec::new();
+        for (app_id, icon_url) in candidates {
+            self.flathub_state.pending_icons.insert(app_id.clone());
+            tasks.push(Task::run(
+                flathub::stream_icon(app_id, icon_url),
+                Message::FlathubEvent,
+            ));
+        }
+        Task::batch(tasks)
     }
 
     fn handle_downloads_message(&mut self, message: downloads_view::Message) -> Task<Message> {

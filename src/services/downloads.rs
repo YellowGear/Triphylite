@@ -119,6 +119,30 @@ pub fn cancel_download(id: u64) -> bool {
     }
 }
 
+/// Returns `true` when `url` is a BitTorrent magnet link or a `.torrent` file
+/// (HTTP(S) URL or local filesystem path).
+pub fn is_torrent(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("magnet:") {
+        return true;
+    }
+    let path_part = if let Some(idx) = lower.find("://") {
+        let after = &lower[idx + 3..];
+        match after.find('/') {
+            Some(slash) => &after[slash..],
+            None => "",
+        }
+    } else {
+        lower.as_str()
+    };
+    let without_query = path_part.split(['?', '#']).next().unwrap_or("");
+    without_query.ends_with(".torrent")
+}
+
 /// Returns `true` when `url` points to a media site best handled by `yt-dlp`.
 pub fn is_media_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
@@ -154,7 +178,9 @@ fn extract_host(url: &str) -> &str {
 pub fn resolve_engine(engine: DownloadEngine, url: &str) -> DownloadEngine {
     match engine {
         DownloadEngine::Auto => {
-            if is_media_url(url) {
+            if is_torrent(url) {
+                DownloadEngine::Aria2
+            } else if is_media_url(url) {
                 DownloadEngine::YtDlp
             } else {
                 DownloadEngine::Aria2
@@ -170,7 +196,7 @@ pub fn resolve_engine_for_request(
     url: &str,
     audio_only: bool,
 ) -> DownloadEngine {
-    if engine == DownloadEngine::Auto && audio_only {
+    if engine == DownloadEngine::Auto && audio_only && !is_torrent(url) {
         DownloadEngine::YtDlp
     } else {
         resolve_engine(engine, url)
@@ -179,7 +205,7 @@ pub fn resolve_engine_for_request(
 
 /// Builds the argument list for `aria2c`.
 pub fn aria2c_args(url: &str, dest_dir: &str) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "-x".to_string(),
         "16".to_string(),
         "-s".to_string(),
@@ -190,11 +216,28 @@ pub fn aria2c_args(url: &str, dest_dir: &str) -> Vec<String> {
         "--file-allocation=falloc".to_string(),
         "--summary-interval=1".to_string(),
         "--console-log-level=notice".to_string(),
-        "--auto-file-renaming=true".to_string(),
-        "-d".to_string(),
-        dest_dir.to_string(),
-        url.to_string(),
-    ]
+    ];
+
+    if is_torrent(url) {
+        args.extend(
+            [
+                "--seed-time=0",
+                "--enable-dht=true",
+                "--bt-enable-lpd=true",
+                "--bt-max-peers=60",
+                "--follow-torrent=true",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+    } else {
+        args.push("--auto-file-renaming=true".to_string());
+    }
+
+    args.push("-d".to_string());
+    args.push(dest_dir.to_string());
+    args.push(url.to_string());
+    args
 }
 
 /// Builds the argument list for `yt-dlp`.
@@ -633,6 +676,77 @@ mod tests {
             resolve_engine(DownloadEngine::YtDlp, "https://example.com/file.iso"),
             DownloadEngine::YtDlp
         );
+    }
+
+    #[test]
+    fn detects_magnet_links_and_torrent_files() {
+        assert!(is_torrent("magnet:?xt=urn:btih:abcdef"));
+        assert!(is_torrent("  MAGNET:?xt=urn:btih:abcdef  "));
+        assert!(is_torrent("https://example.com/fedora.torrent"));
+        assert!(is_torrent("http://example.com/files/debian.iso.torrent?x=1"));
+        assert!(is_torrent("/home/user/Downloads/ubuntu-24.04.torrent"));
+        assert!(is_torrent("./relative/file.TORRENT"));
+
+        assert!(!is_torrent("https://example.com/fedora.iso"));
+        assert!(!is_torrent("/home/user/Downloads/archive.tar.gz"));
+        assert!(!is_torrent("https://www.youtube.com/watch?v=abc"));
+        assert!(!is_torrent("https://example.com/torrent-file"));
+    }
+
+    #[test]
+    fn auto_routes_torrents_and_magnets_to_aria2c() {
+        assert_eq!(
+            resolve_engine(DownloadEngine::Auto, "magnet:?xt=urn:btih:abcdef"),
+            DownloadEngine::Aria2
+        );
+        assert_eq!(
+            resolve_engine(DownloadEngine::Auto, "https://example.com/fedora.torrent"),
+            DownloadEngine::Aria2
+        );
+        assert_eq!(
+            resolve_engine(DownloadEngine::Auto, "/tmp/debian.torrent"),
+            DownloadEngine::Aria2
+        );
+        assert_eq!(
+            resolve_engine(DownloadEngine::Aria2, "magnet:?xt=urn:btih:abcdef"),
+            DownloadEngine::Aria2
+        );
+    }
+
+    #[test]
+    fn generates_optimal_bittorrent_flags_for_aria2c() {
+        let args = aria2c_args("magnet:?xt=urn:btih:abcdef", "/tmp/downloads");
+        let joined = args.join(" ");
+        for flag in [
+            "-x 16",
+            "-s 16",
+            "-k 1M",
+            "--continue=true",
+            "--file-allocation=falloc",
+            "--summary-interval=1",
+            "--console-log-level=notice",
+            "--seed-time=0",
+            "--enable-dht=true",
+            "--bt-enable-lpd=true",
+            "--bt-max-peers=60",
+            "--follow-torrent=true",
+            "-d /tmp/downloads",
+        ] {
+            assert!(
+                joined.contains(flag),
+                "expected `{flag}` in aria2c args: {joined}"
+            );
+        }
+        assert!(!joined.contains("--auto-file-renaming=true"));
+
+        let torrent_file_args = aria2c_args("/home/user/Downloads/debian.torrent", "/tmp");
+        assert!(torrent_file_args.join(" ").contains("--seed-time=0"));
+        assert_eq!(torrent_file_args.last().map(String::as_str), Some("/home/user/Downloads/debian.torrent"));
+
+        let direct_args = aria2c_args("https://example.com/file.iso", "/tmp");
+        let direct_joined = direct_args.join(" ");
+        assert!(direct_joined.contains("--auto-file-renaming=true"));
+        assert!(!direct_joined.contains("--seed-time=0"));
     }
 
     #[test]

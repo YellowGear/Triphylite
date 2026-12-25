@@ -2,6 +2,7 @@ use iced::widget::{button, column, container, progress_bar, row, scrollable, tex
 use iced::{Alignment, Background, Border, Element, Font, Length, Theme};
 
 use crate::core::distro::ToolAvailability;
+use crate::services::downloads;
 use crate::services::models::{DownloadEngine, DownloadItem, DownloadStatus};
 use crate::theme::engine::{self, ResolvedColors};
 use crate::theme::ThemeConfig;
@@ -97,7 +98,7 @@ pub fn view<'a, M: Clone + 'a>(
     }
 
     let url_input = text_input(
-        "Paste file URL, magnet link, or video URL…",
+        "Paste file URL, magnet link, .torrent path, or video URL…",
         &state.url_input,
     )
     .font(Font::MONOSPACE)
@@ -329,20 +330,32 @@ fn download_row<'a, M: Clone + 'a>(
         item.size.clone()
     };
 
-    let title_row = row![
+    let mut title_row = row![
         text(filename_text)
             .size(13)
             .font(bold)
             .color(colors.text_primary)
             .width(Length::Fill),
-        container(text(item.engine.label()).size(10).color(colors.text_primary))
-            .padding([2, 8])
-            .style(engine::badge_style(theme_cfg)),
-        status_badge(&item.status, theme_cfg),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
     .width(Length::Fill);
+
+    if downloads::is_torrent(&item.url) {
+        title_row = title_row.push(
+            container(text("Torrent").size(10).color(colors.text_primary))
+                .padding([2, 8])
+                .style(engine::badge_style(theme_cfg)),
+        );
+    }
+
+    title_row = title_row
+        .push(
+            container(text(item.engine.label()).size(10).color(colors.text_primary))
+                .padding([2, 8])
+                .style(engine::badge_style(theme_cfg)),
+        )
+        .push(status_badge(&item.status, theme_cfg));
 
     let progress_bar = progress_bar(0.0..=100.0, progress)
         .girth(6)
