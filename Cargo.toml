@@ -4,6 +4,30 @@ version = "0.1.0"
 edition = "2024"
 description = "Fast, local-first Linux download manager and Fedora software & system manager"
 license = "MIT"
+repository = "https://github.com/YOUR_USERNAME/triphylite"
+homepage = "https://github.com/YOUR_USERNAME/triphylite"
+keywords = ["fedora", "dnf5", "flatpak", "iced", "linux"]
+categories = ["gui", "os::linux-apis"]
+
+[lints.cargo]
+redundant_homepage = "allow"
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/triphylite", dest = "/usr/bin/triphylite", mode = "755" },
+    { source = "assets/triphylite.desktop", dest = "/usr/share/applications/triphylite.desktop", mode = "644" },
+    { source = "assets/icons/triphylite.svg", dest = "/usr/share/icons/hicolor/scalable/apps/triphylite.svg", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/triphylite/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+sudo = "*"
+
+[package.metadata.generate-rpm.recommends]
+dnf5 = "*"
+flatpak = "*"
+aria2 = "*"
+yt-dlp = "*"
 
 [dependencies]
 directories = "6"

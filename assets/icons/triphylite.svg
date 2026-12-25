@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Triphylite amber mineral emblem">
+  <title>Triphylite</title>
+  <desc>A faceted amber crystal on a dark obsidian rounded square.</desc>
+
+  <!-- Obsidian rounded-square background -->
+  <rect x="8" y="8" width="240" height="240" rx="52" ry="52" fill="#181614" stroke="#2E2A26" stroke-width="4"/>
+
+  <!-- Faceted amber mineral -->
+  <g>
+    <!-- Outer silhouette -->
+    <polygon points="128,42 190,90 190,162 128,214 66,162 66,90" fill="#E09A3E"/>
+
+    <!-- Top-left highlight facet -->
+    <polygon points="128,42 66,90 128,122" fill="#F2BE6B"/>
+    <!-- Top-right facet -->
+    <polygon points="128,42 190,90 128,122" fill="#E09A3E"/>
+    <!-- Left facet -->
+    <polygon points="66,90 66,162 128,122" fill="#D88E33"/>
+    <!-- Right shadow facet -->
+    <polygon points="190,90 190,162 128,122" fill="#B57424"/>
+    <!-- Lower-left shadow facet -->
+    <polygon points="66,162 128,214 128,122" fill="#B57424"/>
+    <!-- Lower-right deep shadow facet -->
+    <polygon points="190,162 128,214 128,122" fill="#9C6220"/>
+
+    <!-- Crisp facet edges -->
+    <polyline points="66,90 128,122 190,90" fill="none" stroke="#181614" stroke-opacity="0.28" stroke-width="2.5" stroke-linejoin="round"/>
+    <polyline points="128,122 128,214" fill="none" stroke="#181614" stroke-opacity="0.28" stroke-width="2.5" stroke-linecap="round"/>
+
+    <!-- Warm specular glint -->
+    <polygon points="112,64 84,86 104,94" fill="#F2BE6B" opacity="0.85"/>
+  </g>
+</svg>

@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-rpm:
+    name: Build Fedora RPM
+    runs-on: ubuntu-latest
+    container: fedora:latest
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            cargo \
+            rust \
+            gcc \
+            gcc-c++ \
+            pkgconf-pkg-config \
+            libxkbcommon-devel \
+            wayland-devel \
+            libX11-devel \
+            libXcursor-devel \
+            libXrandr-devel \
+            libXi-devel \
+            mesa-libEGL-devel \
+            mesa-libGL-devel \
+            fontconfig-devel \
+            git \
+            nodejs \
+            rpm-build \
+            binutils \
+            tar gzip
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-generate-rpm
+        run: cargo install cargo-generate-rpm --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Strip binary
+        run: strip -s target/release/triphylite
+
+      - name: Generate RPM
+        run: cargo generate-rpm
+
+      - name: List generated RPM
+        run: ls -lh target/generate-rpm/*.rpm
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/generate-rpm/*.rpm
+          generate_release_notes: true
+          draft: false
+          prerelease: false
