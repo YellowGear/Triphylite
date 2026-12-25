@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use iced::widget::{button, column, container, row, text, Space, Stack};
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 
@@ -6,14 +8,19 @@ use crate::core::distro::ToolAvailability;
 use crate::core::paths::AppPaths;
 use crate::core::runner::{self, CommandSpec, LogStream, RunnerEvent};
 use crate::services::dnf::{self, DnfEvent};
+use crate::services::downloads::{self, DownloadEvent};
 use crate::services::flatpak::{self, FlatpakEvent};
-use crate::services::models::{FlatpakFilter, UpdateSource};
+use crate::services::models::{
+    DownloadEngine, DownloadItem, DownloadStatus, FlatpakFilter, UpdateSource,
+};
 use crate::services::repos::{self, ReposEvent};
 use crate::services::updates::{self, UpdateEvent};
 use crate::theme::engine::{self, ResolvedColors};
 use crate::theme::ThemeConfig;
+use crate::ui::activity_bar::{self, ActivityStatus};
 use crate::ui::auth_modal::{self, PendingAction, PendingAuth};
 use crate::ui::dnf_view::{self, DnfState};
+use crate::ui::downloads_view::{self, DownloadsState};
 use crate::ui::flatpak_view::{self, FlatpakState};
 use crate::ui::log_drawer::{self, LogEntry};
 use crate::ui::reboot_banner;
@@ -36,10 +43,13 @@ pub struct App {
     updates_state: UpdatesState,
     flatpak_state: FlatpakState,
     dnf_state: DnfState,
+    downloads_state: DownloadsState,
     repos_state: ReposState,
     pending_auth: Option<PendingAuth>,
     last_auth_request: Option<(PendingAction, String)>,
     active_update_streams: usize,
+    activity_label: Option<String>,
+    activity_tick: u64,
 }
 
 /// Top-level UI and async events.
@@ -62,6 +72,9 @@ pub enum Message {
     DnfEvent(DnfEvent),
     Repos(repos_view::Message),
     ReposEvent(ReposEvent),
+    Downloads(downloads_view::Message),
+    DownloadEvent(DownloadEvent),
+    ActivityTick,
     Auth(auth_modal::Message),
     DismissRebootBanner,
 }
@@ -155,10 +168,13 @@ impl App {
             updates_state: UpdatesState::default(),
             flatpak_state: FlatpakState::default(),
             dnf_state: DnfState::default(),
+            downloads_state: DownloadsState::default(),
             repos_state: ReposState::default(),
             pending_auth: None,
             last_auth_request: None,
             active_update_streams: 0,
+            activity_label: None,
+            activity_tick: 0,
         };
 
         (app, Task::none())
@@ -173,7 +189,11 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        Subscription::none()
+        if self.activity_status().is_some() {
+            iced::time::every(Duration::from_millis(60)).map(|_| Message::ActivityTick)
+        } else {
+            Subscription::none()
+        }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -251,6 +271,7 @@ impl App {
                     &mut self.config.theme,
                     &mut self.settings_state,
                     &mut self.config.logs_enabled,
+                    &mut self.config.download_dir,
                     settings_msg,
                 );
                 if !self.config.logs_enabled {
@@ -264,10 +285,7 @@ impl App {
             }
             Message::RunCommand(spec) => {
                 self.running_tasks += 1;
-                if self.config.logs_enabled && !self.config.log_drawer_open {
-                    self.config.log_drawer_open = true;
-                    self.persist_config();
-                }
+                self.activity_label = Some("Running command…".to_string());
                 let logs_enabled = self.config.logs_enabled;
                 Task::run(
                     runner::stream_command(spec, logs_enabled),
@@ -285,6 +303,9 @@ impl App {
                     }
                     RunnerEvent::Finished { command, code } => {
                         self.running_tasks = self.running_tasks.saturating_sub(1);
+                        if self.running_tasks == 0 {
+                            self.activity_label = None;
+                        }
                         let code_str = code
                             .map(|c| c.to_string())
                             .unwrap_or_else(|| "signal".to_string());
@@ -302,6 +323,9 @@ impl App {
                     }
                     RunnerEvent::Failed { command, error } => {
                         self.running_tasks = self.running_tasks.saturating_sub(1);
+                        if self.running_tasks == 0 {
+                            self.activity_label = None;
+                        }
                         self.push_log(
                             LogStream::Error,
                             format!("Failed to run `{command}`: {error}"),
@@ -326,6 +350,7 @@ impl App {
                         self.updates_state.fwupd_checked = false;
                         self.updates_state.has_checked = false;
                         self.updates_state.error_message = None;
+                        self.activity_label = Some("Checking updates…".to_string());
                         self.begin_update_operation(4);
 
                         let tools = self.tools.clone();
@@ -383,6 +408,7 @@ impl App {
                         }
 
                         // Flatpak-only: unprivileged, run directly.
+                        self.activity_label = Some("Updating Flatpak packages…".to_string());
                         self.begin_update_operation(1);
                         let logs_enabled = self.config.logs_enabled;
                         Task::run(
@@ -399,6 +425,7 @@ impl App {
                     }
                     updates_view::Message::UpdateSection(source) => match source {
                         UpdateSource::Flatpak => {
+                            self.activity_label = Some("Updating Flatpak packages…".to_string());
                             self.begin_update_operation(1);
                             let logs_enabled = self.config.logs_enabled;
                             Task::run(
@@ -478,6 +505,11 @@ impl App {
                             run_fwupd,
                         } => {
                             self.updates_state.error_message = None;
+                            self.activity_label = Some(update_action_label(
+                                run_dnf,
+                                run_flatpak,
+                                run_fwupd,
+                            ));
                             self.begin_update_operation(1);
                             Task::run(
                                 updates::update_all(
@@ -493,6 +525,7 @@ impl App {
                         }
                         PendingAction::UpdateSection(source) => {
                             self.updates_state.error_message = None;
+                            self.activity_label = Some(update_section_label(source));
                             self.begin_update_operation(1);
                             Task::run(
                                 updates::update_section(
@@ -510,7 +543,8 @@ impl App {
                             }
                             self.dnf_state.operation_running = true;
                             self.dnf_state.error_message = None;
-                            self.open_log_drawer_if_enabled();
+                            self.activity_label =
+                                Some(format!("Installing DNF package {name}…"));
                             Task::run(
                                 dnf::stream_install(name, password, logs_enabled),
                                 Message::DnfEvent,
@@ -522,9 +556,23 @@ impl App {
                             }
                             self.dnf_state.operation_running = true;
                             self.dnf_state.error_message = None;
-                            self.open_log_drawer_if_enabled();
+                            self.activity_label =
+                                Some(format!("Removing DNF package {name}…"));
                             Task::run(
                                 dnf::stream_remove(name, password, logs_enabled),
+                                Message::DnfEvent,
+                            )
+                        }
+                        PendingAction::DnfReinstall(name) => {
+                            if self.dnf_state.operation_running {
+                                return Task::none();
+                            }
+                            self.dnf_state.operation_running = true;
+                            self.dnf_state.error_message = None;
+                            self.activity_label =
+                                Some(format!("Reinstalling DNF package {name}…"));
+                            Task::run(
+                                dnf::stream_reinstall(name, password, logs_enabled),
                                 Message::DnfEvent,
                             )
                         }
@@ -534,7 +582,8 @@ impl App {
                             }
                             self.dnf_state.operation_running = true;
                             self.dnf_state.error_message = None;
-                            self.open_log_drawer_if_enabled();
+                            self.activity_label =
+                                Some("Removing unused DNF packages…".to_string());
                             Task::run(
                                 dnf::stream_autoremove(password, logs_enabled),
                                 Message::DnfEvent,
@@ -546,7 +595,7 @@ impl App {
                             }
                             self.repos_state.operation_running = true;
                             self.repos_state.error_message = None;
-                            self.open_log_drawer_if_enabled();
+                            self.activity_label = Some("Updating DNF repositories…".to_string());
                             Task::run(
                                 repos::stream_toggle_repo(id, enable, password, logs_enabled),
                                 Message::ReposEvent,
@@ -558,7 +607,7 @@ impl App {
                             }
                             self.repos_state.operation_running = true;
                             self.repos_state.error_message = None;
-                            self.open_log_drawer_if_enabled();
+                            self.activity_label = Some(format!("Enabling Copr repository {repo}…"));
                             Task::run(
                                 repos::stream_copr_enable(repo, password, logs_enabled),
                                 Message::ReposEvent,
@@ -570,7 +619,7 @@ impl App {
                             }
                             self.repos_state.operation_running = true;
                             self.repos_state.error_message = None;
-                            self.open_log_drawer_if_enabled();
+                            self.activity_label = Some("Removing Copr repository…".to_string());
                             Task::run(
                                 repos::stream_copr_remove(repo, password, logs_enabled),
                                 Message::ReposEvent,
@@ -662,6 +711,7 @@ impl App {
                             self.updates_state.is_busy = false;
                             self.updates_state.has_checked = true;
                             self.running_tasks = self.running_tasks.saturating_sub(1);
+                            self.activity_label = None;
                         }
                     }
                 }
@@ -677,6 +727,12 @@ impl App {
             Message::DnfEvent(event) => self.handle_dnf_event(event),
             Message::Repos(repos_msg) => self.handle_repos_message(repos_msg),
             Message::ReposEvent(event) => self.handle_repos_event(event),
+            Message::Downloads(downloads_msg) => self.handle_downloads_message(downloads_msg),
+            Message::DownloadEvent(event) => self.handle_download_event(event),
+            Message::ActivityTick => {
+                self.activity_tick = self.activity_tick.wrapping_add(1);
+                Task::none()
+            }
             Message::DismissRebootBanner => {
                 self.updates_state.reboot_dismissed = true;
                 Task::none()
@@ -702,22 +758,26 @@ impl App {
             Message::DismissRebootBanner,
         );
 
-        let main_content: Element<'_, Message> = if let Some(b) = banner {
-            column![
+        let activity = self.activity_status();
+        let mut main_column = column![].width(Length::Fill).height(Length::Fill);
+        if let Some(status) = activity {
+            main_column = main_column.push(activity_bar::view(
+                status,
+                self.activity_tick,
+                &self.config.theme,
+            ));
+        }
+        if let Some(b) = banner {
+            main_column = main_column.push(
                 container(b).padding(iced::Padding {
                     top: 16.0,
                     right: 24.0,
                     bottom: 0.0,
                     left: 24.0,
                 }),
-                main_pane,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-        } else {
-            main_pane
-        };
+            );
+        }
+        let main_content: Element<'_, Message> = main_column.push(main_pane).into();
 
         let right_column: Element<'_, Message> = if self.config.logs_enabled {
             let drawer = log_drawer::view(
@@ -763,6 +823,7 @@ impl App {
                 &self.config.theme,
                 &self.settings_state,
                 self.config.logs_enabled,
+                &self.config.download_dir,
                 &self.tools,
                 Message::Settings,
             );
@@ -804,6 +865,16 @@ impl App {
             );
         }
 
+        if self.active_tab == NavTab::Downloads {
+            return downloads_view::view(
+                &self.downloads_state,
+                &self.tools,
+                &self.config.download_dir,
+                &self.config.theme,
+                Message::Downloads,
+            );
+        }
+
         let colors = ResolvedColors::from_config(&self.config.theme);
 
         let (subtitle, phase_note) = match self.active_tab {
@@ -814,10 +885,7 @@ impl App {
             NavTab::Flatpak => unreachable!("Flatpak view handled above"),
             NavTab::Dnf => unreachable!("DNF view handled above"),
             NavTab::Repos => unreachable!("Repos view handled above"),
-            NavTab::Downloads => (
-                "Multi-connection downloads & video grabber",
-                "Scheduled for Phase 6 (aria2c, yt-dlp/ffmpeg, persistent queue).",
-            ),
+            NavTab::Downloads => unreachable!("Downloads view handled above"),
             NavTab::Settings => unreachable!("Settings view handled above"),
         };
 
@@ -888,7 +956,7 @@ impl App {
 
         let content = column![header, placeholder_card, tools_card]
             .spacing(16)
-            .max_width(820);
+            .width(Length::Fill);
 
         container(content)
             .width(Length::Fill)
@@ -909,10 +977,6 @@ impl App {
         self.updates_state.is_busy = true;
         self.active_update_streams = stream_count;
         self.running_tasks += 1;
-        if self.config.logs_enabled && !self.config.log_drawer_open {
-            self.config.log_drawer_open = true;
-            self.persist_config();
-        }
     }
 
     fn push_log(&mut self, stream: LogStream, text: String) {
@@ -978,6 +1042,7 @@ impl App {
                 }
                 self.flatpak_state.operation_running = true;
                 self.flatpak_state.error_message = None;
+                self.activity_label = Some("Cleaning unused Flatpak runtimes…".to_string());
                 let logs_enabled = self.config.logs_enabled;
                 Task::run(
                     flatpak::stream_uninstall_unused(
@@ -1025,6 +1090,7 @@ impl App {
                 }
                 self.flatpak_state.operation_running = true;
                 self.flatpak_state.error_message = None;
+                self.activity_label = Some("Installing Flatpak…".to_string());
                 let logs_enabled = self.config.logs_enabled;
                 Task::run(
                     flatpak::stream_install(
@@ -1042,10 +1108,29 @@ impl App {
                 }
                 self.flatpak_state.operation_running = true;
                 self.flatpak_state.error_message = None;
+                self.activity_label = Some("Uninstalling Flatpak…".to_string());
                 let logs_enabled = self.config.logs_enabled;
                 Task::run(
                     flatpak::stream_uninstall(
                         app_id,
+                        self.flatpak_state.filter,
+                        logs_enabled,
+                    ),
+                    Message::FlatpakEvent,
+                )
+            }
+            flatpak_view::Message::Reinstall { app_id, origin } => {
+                if self.flatpak_state.is_busy() || self.tools.flatpak.is_none() {
+                    return Task::none();
+                }
+                self.flatpak_state.operation_running = true;
+                self.flatpak_state.error_message = None;
+                self.activity_label = Some("Reinstalling Flatpak…".to_string());
+                let logs_enabled = self.config.logs_enabled;
+                Task::run(
+                    flatpak::stream_reinstall(
+                        app_id,
+                        origin,
                         self.flatpak_state.filter,
                         logs_enabled,
                     ),
@@ -1107,6 +1192,7 @@ impl App {
             }
             FlatpakEvent::OperationFinished(result) => {
                 self.flatpak_state.operation_running = false;
+                self.activity_label = None;
                 match result {
                     Ok(()) => {
                         self.flatpak_state.error_message = None;
@@ -1133,6 +1219,7 @@ impl App {
             }
             FlatpakEvent::RemoteOperationFinished(result) => {
                 self.repos_state.operation_running = false;
+                self.activity_label = None;
                 match result {
                     Ok(()) => {
                         self.repos_state.error_message = None;
@@ -1143,13 +1230,6 @@ impl App {
                 }
                 Task::none()
             }
-        }
-    }
-
-    fn open_log_drawer_if_enabled(&mut self) {
-        if self.config.logs_enabled && !self.config.log_drawer_open {
-            self.config.log_drawer_open = true;
-            self.persist_config();
         }
     }
 
@@ -1265,6 +1345,15 @@ impl App {
                 self.request_privileged_action(action, summary, false);
                 Task::none()
             }
+            dnf_view::Message::Reinstall { name } => {
+                if self.dnf_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                let action = PendingAction::DnfReinstall(name.clone());
+                let summary = format!("Reinstall DNF package `{name}`?");
+                self.request_privileged_action(action, summary, false);
+                Task::none()
+            }
         }
     }
 
@@ -1316,6 +1405,7 @@ impl App {
             }
             DnfEvent::OperationFinished(result) => {
                 self.dnf_state.operation_running = false;
+                self.activity_label = None;
                 match result {
                     Ok(()) => {
                         self.dnf_state.error_message = None;
@@ -1404,7 +1494,7 @@ impl App {
                 }
                 self.repos_state.operation_running = true;
                 self.repos_state.error_message = None;
-                self.open_log_drawer_if_enabled();
+                self.activity_label = Some("Enabling Flathub…".to_string());
                 if let Some(remote) = self.repos_state.flathub_remote()
                     && !remote.enabled
                 {
@@ -1425,7 +1515,7 @@ impl App {
                 }
                 self.repos_state.operation_running = true;
                 self.repos_state.error_message = None;
-                self.open_log_drawer_if_enabled();
+                self.activity_label = Some("Adding Flathub Beta…".to_string());
                 Task::run(
                     flatpak::stream_add_flathub_beta(logs_enabled),
                     Message::FlatpakEvent,
@@ -1437,7 +1527,10 @@ impl App {
                 }
                 self.repos_state.operation_running = true;
                 self.repos_state.error_message = None;
-                self.open_log_drawer_if_enabled();
+                self.activity_label = Some(format!(
+                    "{} Flatpak remote {name}…",
+                    if enabled { "Enabling" } else { "Disabling" }
+                ));
                 Task::run(
                     flatpak::stream_toggle_remote(name, enabled, logs_enabled),
                     Message::FlatpakEvent,
@@ -1449,7 +1542,7 @@ impl App {
                 }
                 self.repos_state.operation_running = true;
                 self.repos_state.error_message = None;
-                self.open_log_drawer_if_enabled();
+                self.activity_label = Some(format!("Removing Flatpak remote {name}…"));
                 Task::run(
                     flatpak::stream_delete_remote(name, logs_enabled),
                     Message::FlatpakEvent,
@@ -1492,6 +1585,7 @@ impl App {
             }
             ReposEvent::OperationFinished(result) => {
                 self.repos_state.operation_running = false;
+                self.activity_label = None;
                 match result {
                     Ok(()) => {
                         self.repos_state.error_message = None;
@@ -1510,6 +1604,282 @@ impl App {
         }
     }
 
+    fn activity_status(&self) -> Option<ActivityStatus> {
+        if let Some(item) = self.downloads_state.items.iter().find(|item| {
+            matches!(
+                item.status,
+                DownloadStatus::Downloading | DownloadStatus::Queued
+            )
+        }) {
+            let progress = if item.status == DownloadStatus::Downloading {
+                Some(item.progress / 100.0)
+            } else {
+                None
+            };
+            return Some(ActivityStatus {
+                label: format!("Downloading {}…", item.filename),
+                progress,
+            });
+        }
+
+        if self.updates_state.is_busy {
+            return Some(ActivityStatus {
+                label: self
+                    .activity_label
+                    .clone()
+                    .unwrap_or_else(|| "Working on updates…".to_string()),
+                progress: None,
+            });
+        }
+
+        if self.dnf_state.operation_running {
+            return Some(ActivityStatus {
+                label: self
+                    .activity_label
+                    .clone()
+                    .unwrap_or_else(|| "Applying DNF package changes…".to_string()),
+                progress: None,
+            });
+        }
+
+        if self.flatpak_state.operation_running {
+            return Some(ActivityStatus {
+                label: self
+                    .activity_label
+                    .clone()
+                    .unwrap_or_else(|| "Applying Flatpak changes…".to_string()),
+                progress: None,
+            });
+        }
+
+        if self.repos_state.operation_running {
+            return Some(ActivityStatus {
+                label: self
+                    .activity_label
+                    .clone()
+                    .unwrap_or_else(|| "Applying repository changes…".to_string()),
+                progress: None,
+            });
+        }
+
+        let fallback_label = if self.flatpak_state.loading_installed {
+            Some("Loading installed Flatpak packages…")
+        } else if self.flatpak_state.searching {
+            Some("Searching Flatpak remotes…")
+        } else if self.dnf_state.loading {
+            Some("Loading installed DNF packages…")
+        } else if self.dnf_state.searching {
+            Some("Searching DNF repositories…")
+        } else if self.repos_state.dnf_loading || self.repos_state.flatpak_loading {
+            Some("Loading repositories…")
+        } else if self.running_tasks > 0 {
+            Some("Running command…")
+        } else {
+            None
+        };
+
+        fallback_label.map(|label| ActivityStatus {
+            label: label.to_string(),
+            progress: None,
+        })
+    }
+
+    fn handle_downloads_message(&mut self, message: downloads_view::Message) -> Task<Message> {
+        match message {
+            downloads_view::Message::UrlChanged(value) => {
+                self.downloads_state.url_input = value;
+                self.downloads_state.error_message = None;
+                Task::none()
+            }
+            downloads_view::Message::SelectEngine(engine) => {
+                self.downloads_state.engine = engine;
+                Task::none()
+            }
+            downloads_view::Message::ToggleAudioOnly => {
+                self.downloads_state.audio_only = !self.downloads_state.audio_only;
+                Task::none()
+            }
+            downloads_view::Message::DestDirChanged(value) => {
+                self.config.download_dir = value;
+                self.persist_config();
+                Task::none()
+            }
+            downloads_view::Message::Submit => self.submit_download(),
+            downloads_view::Message::Cancel { id } => {
+                if let Some(item) = self
+                    .downloads_state
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == id)
+                {
+                    match item.status {
+                        DownloadStatus::Queued => {
+                            let _ = downloads::cancel_download(id);
+                            item.status = DownloadStatus::Cancelled;
+                        }
+                        DownloadStatus::Downloading => {
+                            let _ = downloads::cancel_download(id);
+                        }
+                        _ => {}
+                    }
+                }
+                Task::none()
+            }
+            downloads_view::Message::Remove { id } => {
+                if let Some(item) = self
+                    .downloads_state
+                    .items
+                    .iter()
+                    .find(|item| item.id == id)
+                    && matches!(
+                        item.status,
+                        DownloadStatus::Queued | DownloadStatus::Downloading
+                    )
+                {
+                    let _ = downloads::cancel_download(id);
+                }
+                self.downloads_state.items.retain(|item| item.id != id);
+                Task::none()
+            }
+        }
+    }
+
+    fn submit_download(&mut self) -> Task<Message> {
+        let url = self.downloads_state.url_input.trim().to_string();
+        if url.is_empty() {
+            return Task::none();
+        }
+        let audio_only = self.downloads_state.audio_only;
+        let resolved =
+            downloads::resolve_engine_for_request(self.downloads_state.engine, &url, audio_only);
+        let available = match resolved {
+            DownloadEngine::Aria2 => self.tools.aria2c.is_some(),
+            DownloadEngine::YtDlp => self.tools.yt_dlp.is_some(),
+            DownloadEngine::Auto => true,
+        };
+        if !available {
+            self.downloads_state.error_message = Some(format!(
+                "{} is not installed on PATH.",
+                resolved.label()
+            ));
+            return Task::none();
+        }
+        let dest_dir = self.config.download_dir.trim().to_string();
+        if dest_dir.is_empty() {
+            self.downloads_state.error_message =
+                Some("Please set a download destination directory.".to_string());
+            return Task::none();
+        }
+
+        let id = self.downloads_state.next_id;
+        self.downloads_state.next_id += 1;
+        let item = DownloadItem {
+            id,
+            url: url.clone(),
+            filename: downloads::suggest_filename(&url),
+            engine: resolved,
+            dest_dir: dest_dir.clone(),
+            progress: 0.0,
+            speed: String::new(),
+            eta: String::new(),
+            size: String::new(),
+            status: DownloadStatus::Queued,
+        };
+        self.downloads_state.items.push(item);
+        self.downloads_state.url_input.clear();
+        self.downloads_state.error_message = None;
+
+        Task::run(
+            downloads::stream_download(id, url, resolved, dest_dir, audio_only),
+            Message::DownloadEvent,
+        )
+    }
+
+    fn handle_download_event(&mut self, event: DownloadEvent) -> Task<Message> {
+        match event {
+            DownloadEvent::Started { id, filename } => {
+                if let Some(item) = self
+                    .downloads_state
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == id)
+                {
+                    if item.status == DownloadStatus::Queued {
+                        item.status = DownloadStatus::Downloading;
+                    }
+                    if !filename.trim().is_empty() {
+                        item.filename = filename;
+                    }
+                }
+            }
+            DownloadEvent::Progress {
+                id,
+                progress,
+                speed,
+                eta,
+                size,
+                filename,
+            } => {
+                if let Some(item) = self
+                    .downloads_state
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == id)
+                    && item.status != DownloadStatus::Cancelled
+                {
+                    item.status = DownloadStatus::Downloading;
+                    item.progress = progress.clamp(0.0, 100.0);
+                    item.speed = speed;
+                    item.eta = eta;
+                    item.size = size;
+                    if let Some(name) = filename
+                        && !name.trim().is_empty()
+                    {
+                        item.filename = name;
+                    }
+                }
+            }
+            DownloadEvent::Completed { id } => {
+                if let Some(item) = self
+                    .downloads_state
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == id)
+                {
+                    item.status = DownloadStatus::Completed;
+                    item.progress = 100.0;
+                    item.speed.clear();
+                    item.eta.clear();
+                }
+            }
+            DownloadEvent::Failed { id, error } => {
+                if let Some(item) = self
+                    .downloads_state
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == id)
+                {
+                    item.status = DownloadStatus::Failed(error);
+                    item.speed.clear();
+                    item.eta.clear();
+                }
+            }
+            DownloadEvent::Cancelled { id } => {
+                if let Some(item) = self
+                    .downloads_state
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == id)
+                {
+                    item.status = DownloadStatus::Cancelled;
+                    item.speed.clear();
+                    item.eta.clear();
+                }
+            }
+        }
+        Task::none()
+    }
+
     fn reopen_auth_on_failure(&mut self, err: &str) -> bool {
         if !is_sudo_auth_failure(err) {
             return false;
@@ -1521,6 +1891,7 @@ impl App {
             PendingAction::UpdateSection(UpdateSource::Dnf)
             | PendingAction::UpdateAll { run_dnf: true, .. } => self.dnf_includes_kernel(),
             PendingAction::DnfInstall { name } => name.starts_with("kernel"),
+            PendingAction::DnfReinstall(name) => name.starts_with("kernel"),
             _ => false,
         };
         let mut pending =
@@ -1590,6 +1961,27 @@ fn update_all_summary(
         "Apply updates?".to_string()
     } else {
         format!("{}?", parts.join(" + "))
+    }
+}
+
+fn update_section_label(source: UpdateSource) -> String {
+    match source {
+        UpdateSource::Dnf => "Upgrading DNF packages…".to_string(),
+        UpdateSource::Flatpak => "Updating Flatpak packages…".to_string(),
+        UpdateSource::Firmware => "Updating firmware…".to_string(),
+    }
+}
+
+fn update_action_label(run_dnf: bool, run_flatpak: bool, run_fwupd: bool) -> String {
+    match (run_dnf, run_flatpak, run_fwupd) {
+        (true, true, true) => "Upgrading DNF, Flatpak, and firmware…".to_string(),
+        (true, true, false) => "Upgrading DNF and Flatpak packages…".to_string(),
+        (true, false, true) => "Upgrading DNF packages and firmware…".to_string(),
+        (false, true, true) => "Updating Flatpak packages and firmware…".to_string(),
+        (true, false, false) => "Upgrading DNF packages…".to_string(),
+        (false, true, false) => "Updating Flatpak packages…".to_string(),
+        (false, false, true) => "Updating firmware…".to_string(),
+        (false, false, false) => "Working on updates…".to_string(),
     }
 }
 

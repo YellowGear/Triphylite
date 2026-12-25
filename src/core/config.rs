@@ -10,6 +10,17 @@ fn default_true() -> bool {
     true
 }
 
+/// Resolves the default download directory (`~/Downloads` or XDG downloads dir).
+pub fn default_download_dir() -> String {
+    if let Some(user_dirs) = directories::UserDirs::new() {
+        if let Some(downloads) = user_dirs.download_dir() {
+            return downloads.display().to_string();
+        }
+        return user_dirs.home_dir().join("Downloads").display().to_string();
+    }
+    "Downloads".to_string()
+}
+
 /// Persisted application configuration stored at `~/.config/triphylite/config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -24,6 +35,9 @@ pub struct AppConfig {
     /// Dynamic theme presets and color overrides.
     #[serde(default)]
     pub theme: ThemeConfig,
+    /// Destination directory for downloads from the Download Manager tab.
+    #[serde(default = "default_download_dir")]
+    pub download_dir: String,
 }
 
 impl Default for AppConfig {
@@ -33,6 +47,7 @@ impl Default for AppConfig {
             max_log_lines: 1000,
             logs_enabled: true,
             theme: ThemeConfig::default(),
+            download_dir: default_download_dir(),
         }
     }
 }

@@ -81,6 +81,50 @@ pub struct FlatpakRemote {
     pub enabled: bool,
 }
 
+/// Backend engine used for a download.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DownloadEngine {
+    #[default]
+    Auto,
+    Aria2,
+    YtDlp,
+}
+
+impl DownloadEngine {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Aria2 => "aria2c",
+            Self::YtDlp => "yt-dlp",
+        }
+    }
+}
+
+/// Lifecycle state of a queued or finished download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Queued,
+    Downloading,
+    Completed,
+    Failed(String),
+    Cancelled,
+}
+
+/// A single download tracked by the download manager tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadItem {
+    pub id: u64,
+    pub url: String,
+    pub filename: String,
+    pub engine: DownloadEngine,
+    pub dest_dir: String,
+    pub progress: f32,
+    pub speed: String,
+    pub eta: String,
+    pub size: String,
+    pub status: DownloadStatus,
+}
+
 /// Reboot recommendation status reported by `dnf5 needs-restarting --json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RebootStatus {

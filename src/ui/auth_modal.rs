@@ -20,6 +20,7 @@ pub enum PendingAction {
     DnfRemove {
         name: String,
     },
+    DnfReinstall(String),
     DnfAutoremove,
     RepoToggle {
         id: String,

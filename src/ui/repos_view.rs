@@ -84,7 +84,7 @@ pub fn view<'a, M: Clone + 'a>(
     ]
     .spacing(4);
 
-    let mut content = column![header].spacing(14).max_width(900);
+    let mut content = column![header].spacing(14).width(Length::Fill);
 
     if let Some(err) = &state.error_message {
         content = content.push(

@@ -1,5 +1,5 @@
 use iced::theme::Palette;
-use iced::widget::{button, container, rule, slider, text_input};
+use iced::widget::{button, container, progress_bar, rule, slider, text_input};
 use iced::{Background, Border, Color, Theme};
 
 use crate::theme::presets::ThemeConfig;
@@ -290,6 +290,16 @@ pub fn hex_input_style(
             value: c.text_primary,
             selection: with_alpha(c.accent, 0.35),
         }
+    }
+}
+
+/// Accent-tinted slim progress bar style used for download and activity bars.
+pub fn progress_bar_style(cfg: &ThemeConfig) -> impl Fn(&Theme) -> progress_bar::Style + Copy {
+    let c = ResolvedColors::from_config(cfg);
+    move |_theme: &Theme| progress_bar::Style {
+        background: Background::Color(c.terminal_bg),
+        bar: Background::Color(c.accent),
+        border: Border::default().rounded(3.0),
     }
 }
 

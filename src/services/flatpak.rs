@@ -94,6 +94,21 @@ pub fn uninstall_spec(app_id: &str) -> CommandSpec {
     CommandSpec::new("flatpak", ["uninstall", "-y", app_id])
 }
 
+/// Returns the `CommandSpec` for reinstalling a Flatpak from its origin.
+pub fn reinstall_spec(app_id: &str, origin: &str) -> CommandSpec {
+    let mut args = vec![
+        "install".to_string(),
+        "--reinstall".to_string(),
+        "-y".to_string(),
+    ];
+    let origin = origin.trim();
+    if !origin.is_empty() {
+        args.push(origin.to_string());
+    }
+    args.push(app_id.to_string());
+    CommandSpec::new("flatpak", args)
+}
+
 /// Returns the `CommandSpec` for removing unused Flatpak runtimes.
 pub fn uninstall_unused_spec() -> CommandSpec {
     CommandSpec::new("flatpak", ["uninstall", "--unused", "-y"])
@@ -612,6 +627,16 @@ pub fn stream_uninstall(
     logs_enabled: bool,
 ) -> impl Stream<Item = FlatpakEvent> {
     mutation_stream(uninstall_spec(&app_id), filter, logs_enabled)
+}
+
+/// Reinstalls a Flatpak app from its origin, then refreshes the installed list.
+pub fn stream_reinstall(
+    app_id: String,
+    origin: String,
+    filter: FlatpakFilter,
+    logs_enabled: bool,
+) -> impl Stream<Item = FlatpakEvent> {
+    mutation_stream(reinstall_spec(&app_id, &origin), filter, logs_enabled)
 }
 
 /// Removes unused Flatpak runtimes, then refreshes the installed list.

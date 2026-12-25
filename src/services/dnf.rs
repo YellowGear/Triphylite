@@ -207,6 +207,26 @@ pub fn remove_spec(password: impl Into<String>, pkg_name: &str) -> CommandSpec {
     .with_secret(password)
 }
 
+/// Returns the `CommandSpec` for reinstalling a DNF5 package via `sudo -S`.
+pub fn reinstall_spec(password: impl Into<String>, pkg_name: &str) -> CommandSpec {
+    CommandSpec::new(
+        "sudo",
+        [
+            "-S",
+            "-p",
+            "",
+            "dnf5",
+            "reinstall",
+            "-y",
+            "--setopt=max_parallel_downloads=10",
+            "--setopt=skip_if_unavailable=True",
+            pkg_name,
+        ],
+    )
+    .with_env("DNF5_FORCE_INTERACTIVE", "0")
+    .with_secret(password)
+}
+
 /// Returns the `CommandSpec` for removing unused DNF5 packages via `sudo -S`.
 pub fn autoremove_spec(password: impl Into<String>) -> CommandSpec {
     CommandSpec::new(
@@ -379,6 +399,15 @@ pub fn stream_remove(
     logs_enabled: bool,
 ) -> impl Stream<Item = DnfEvent> {
     mutation_stream(remove_spec(password, &pkg_name), logs_enabled)
+}
+
+/// Reinstalls a DNF5 package, then refreshes installed packages.
+pub fn stream_reinstall(
+    pkg_name: String,
+    password: String,
+    logs_enabled: bool,
+) -> impl Stream<Item = DnfEvent> {
+    mutation_stream(reinstall_spec(password, &pkg_name), logs_enabled)
 }
 
 /// Autoremoves unused DNF5 packages, then refreshes installed packages.

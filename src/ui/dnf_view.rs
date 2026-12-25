@@ -43,6 +43,7 @@ pub enum Message {
     ClearSearch,
     Install { name: String },
     Remove { name: String },
+    Reinstall { name: String },
 }
 
 pub fn view<'a, M: Clone + 'a>(
@@ -160,7 +161,7 @@ pub fn view<'a, M: Clone + 'a>(
 
     let mut content = column![header, toolbar, search_bar]
         .spacing(14)
-        .max_width(900)
+        .width(Length::Fill)
         .height(Length::Fill);
 
     if let Some(err) = &state.error_message {
@@ -218,7 +219,7 @@ fn view_missing_dnf<'a, M: Clone + 'a>(theme_cfg: &'a ThemeConfig) -> Element<'a
         .style(engine::card_style(theme_cfg)),
     ]
     .spacing(16)
-    .max_width(900);
+    .width(Length::Fill);
 
     container(scrollable(container(content).width(Length::Fill).padding(24)))
         .width(Length::Fill)
@@ -331,6 +332,15 @@ fn installed_row<'a, M: Clone + 'a>(
         container(text(repo).size(10).color(colors.text_primary))
             .padding([2, 8])
             .style(engine::badge_style(theme_cfg)),
+        styled_button(
+            "Reinstall",
+            false,
+            !state.operation_running,
+            theme_cfg,
+            map_msg(Message::Reinstall {
+                name: item.name.clone(),
+            }),
+        ),
         styled_button(
             "Remove",
             false,

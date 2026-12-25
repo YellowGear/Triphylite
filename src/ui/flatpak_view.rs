@@ -75,6 +75,7 @@ pub enum Message {
     ClearSearch,
     Install { app_id: String, remotes: String },
     Uninstall { app_id: String },
+    Reinstall { app_id: String, origin: String },
 }
 
 pub fn view<'a, M: Clone + 'a>(
@@ -202,7 +203,7 @@ pub fn view<'a, M: Clone + 'a>(
 
     let mut content = column![header, toolbar, search_bar]
         .spacing(14)
-        .max_width(900)
+        .width(Length::Fill)
         .height(Length::Fill);
 
     if let Some(err) = &state.error_message {
@@ -258,7 +259,7 @@ fn view_missing_flatpak<'a, M: Clone + 'a>(theme_cfg: &'a ThemeConfig) -> Elemen
         .style(engine::card_style(theme_cfg)),
     ]
     .spacing(16)
-    .max_width(900);
+    .width(Length::Fill);
 
     container(scrollable(container(content).width(Length::Fill).padding(24)))
         .width(Length::Fill)
@@ -367,6 +368,16 @@ fn installed_row<'a, M: Clone + 'a>(
             .size(11)
             .color(colors.text_muted)
             .width(82),
+        styled_button(
+            "Reinstall",
+            false,
+            !state.operation_running,
+            theme_cfg,
+            map_msg(Message::Reinstall {
+                app_id: item.app_id.clone(),
+                origin: item.origin.clone(),
+            }),
+        ),
         styled_button(
             "Uninstall",
             false,

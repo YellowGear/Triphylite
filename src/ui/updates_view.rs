@@ -104,7 +104,7 @@ pub fn view<'a, M: Clone + 'a>(
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    let mut sections = column![header].spacing(16).max_width(860);
+    let mut sections = column![header].spacing(16).width(Length::Fill);
 
     if let Some(err) = &state.error_message {
         sections = sections.push(

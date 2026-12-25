@@ -1,5 +1,7 @@
+pub mod activity_bar;
 pub mod auth_modal;
 pub mod dnf_view;
+pub mod downloads_view;
 pub mod flatpak_view;
 pub mod log_drawer;
 pub mod reboot_banner;

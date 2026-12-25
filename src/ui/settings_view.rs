@@ -64,6 +64,7 @@ pub enum Message {
     ApplyHex(ColorTarget),
     ResetDefaults,
     ToggleLogs,
+    DownloadDirChanged(String),
     PreviewNoop,
 }
 
@@ -76,6 +77,7 @@ pub fn update(
     theme_cfg: &mut ThemeConfig,
     state: &mut SettingsState,
     logs_enabled: &mut bool,
+    download_dir: &mut String,
     message: Message,
 ) -> bool {
     match message {
@@ -175,6 +177,10 @@ pub fn update(
             *logs_enabled = !*logs_enabled;
             true
         }
+        Message::DownloadDirChanged(value) => {
+            *download_dir = value;
+            true
+        }
         Message::PreviewNoop => false,
     }
 }
@@ -184,6 +190,7 @@ pub fn view<'a, M: Clone + 'a>(
     theme_cfg: &'a ThemeConfig,
     state: &'a SettingsState,
     logs_enabled: bool,
+    download_dir: &'a str,
     tools: &'a ToolAvailability,
     map_msg: impl Fn(Message) -> M + Copy + 'a,
 ) -> Element<'a, M> {
@@ -254,6 +261,7 @@ pub fn view<'a, M: Clone + 'a>(
     .style(engine::card_style(theme_cfg));
 
     let preview_card = view_preview_strip(theme_cfg, map_msg);
+    let downloads_card = view_download_dir_card(theme_cfg, download_dir, map_msg);
     let logs_card = view_logs_card(theme_cfg, logs_enabled, map_msg);
     let tools_card = view_tools_card(theme_cfg, tools);
 
@@ -262,11 +270,12 @@ pub fn view<'a, M: Clone + 'a>(
         presets_card,
         color_controls_card,
         preview_card,
+        downloads_card,
         logs_card,
         tools_card
     ]
     .spacing(16)
-    .max_width(860);
+    .width(Length::Fill);
 
     let scrolled = scrollable(container(content).width(Length::Fill).padding(24))
         .width(Length::Fill)
@@ -540,6 +549,35 @@ fn view_preview_strip<'a, M: Clone + 'a>(
     .into()
 }
 
+fn view_download_dir_card<'a, M: Clone + 'a>(
+    theme_cfg: &'a ThemeConfig,
+    download_dir: &'a str,
+    map_msg: impl Fn(Message) -> M + Copy + 'a,
+) -> Element<'a, M> {
+    let colors = ResolvedColors::from_config(theme_cfg);
+    container(
+        column![
+            text("Download Directory").size(14).color(colors.text_primary),
+            text("Destination folder used by aria2c and yt-dlp.")
+                .size(11)
+                .color(colors.text_muted),
+            text_input("~/Downloads", download_dir)
+                .font(Font::MONOSPACE)
+                .size(12)
+                .padding([8, 10])
+                .on_input(move |value| map_msg(Message::DownloadDirChanged(value)))
+                .style(engine::hex_input_style(theme_cfg, false))
+                .width(Length::Fill),
+        ]
+        .spacing(8)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(16)
+    .style(engine::card_style(theme_cfg))
+    .into()
+}
+
 fn view_logs_card<'a, M: Clone + 'a>(
     theme_cfg: &'a ThemeConfig,
     logs_enabled: bool,
@@ -633,12 +671,14 @@ mod tests {
         let mut cfg = ThemeConfig::default();
         let mut state = SettingsState::from_theme(&cfg);
         let mut logs_enabled = true;
+        let mut download_dir = String::new();
 
         // Partial hex does not overwrite active color or trigger save.
         let save = update(
             &mut cfg,
             &mut state,
             &mut logs_enabled,
+            &mut download_dir,
             Message::HexInputChanged {
                 target: ColorTarget::Accent,
                 value: "#123".to_string(),
@@ -652,6 +692,7 @@ mod tests {
             &mut cfg,
             &mut state,
             &mut logs_enabled,
+            &mut download_dir,
             Message::HexInputChanged {
                 target: ColorTarget::Accent,
                 value: "#3c8ee6".to_string(),
@@ -665,6 +706,7 @@ mod tests {
             &mut cfg,
             &mut state,
             &mut logs_enabled,
+            &mut download_dir,
             Message::ApplyHex(ColorTarget::Accent),
         );
         assert!(save);
@@ -676,11 +718,13 @@ mod tests {
         let mut cfg = ThemeConfig::default();
         let mut state = SettingsState::from_theme(&cfg);
         let mut logs_enabled = true;
+        let mut download_dir = String::new();
 
         let save = update(
             &mut cfg,
             &mut state,
             &mut logs_enabled,
+            &mut download_dir,
             Message::SliderChanged {
                 target: ColorTarget::Button,
                 channel: Channel::Red,
@@ -694,6 +738,7 @@ mod tests {
             &mut cfg,
             &mut state,
             &mut logs_enabled,
+            &mut download_dir,
             Message::SliderReleased,
         );
         assert!(save);
@@ -704,11 +749,13 @@ mod tests {
         let mut cfg = ThemeConfig::default();
         let mut state = SettingsState::from_theme(&cfg);
         let mut logs_enabled = true;
+        let mut download_dir = String::new();
 
         let save = update(
             &mut cfg,
             &mut state,
             &mut logs_enabled,
+            &mut download_dir,
             Message::ToggleLogs,
         );
         assert!(save);
