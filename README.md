@@ -7,9 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![CI](https://github.com/YOUR_USERNAME/triphylite/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR_USERNAME/triphylite/actions/workflows/ci.yml)
 
-![Triphylite](docs/screenshot.png)
-
-> **Screenshot placeholder:** drop a screenshot of the app at `docs/screenshot.png` (recommended 1600×1000 or similar 16:10 capture of the main window) to display it here.
+![Triphylite](docs/preview.png)
 
 ---
 
@@ -19,7 +17,7 @@
 - **Parallel Updates** — run DNF5, Flatpak, and firmware updates concurrently, with a dedicated kernel restart banner when a new Linux kernel is installed.
 - **DNF5, Flatpak & Copr Management** — inspect packages, search and install/remove/reinstall, manage repositories, and enable or remove Copr projects.
 - **Multi-Engine Download Manager** — download files and media with automatic engine selection across `aria2c`, `yt-dlp`, and BitTorrent, with live progress, speed, ETA, and cancellation.
-- **Amber Mineral UI** — a crisp native Iced interface with an Obsidian dark base and warm amber accents, plus selectable theme presets.
+- **Customizable UI** — literally what it says what are you expecting
 
 ## Installation
 
@@ -69,6 +67,10 @@ sudo dnf install aria2 yt-dlp flatpak
 ```
 
 `dnf5` and `sudo` are standard on Fedora. Firmware updates use `fwupd` when available.
+
+## Notice
+
+This app was developed via help of AI expect errors.
 
 ## Security Note
 
