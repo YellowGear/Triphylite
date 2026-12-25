@@ -1,0 +1,99 @@
+/// Backend source for a pending software or firmware update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSource {
+    Dnf,
+    Flatpak,
+    Firmware,
+}
+
+/// A single pending update reported by DNF5, Flatpak, or fwupd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUpdate {
+    pub name: String,
+    pub id: String,
+    pub version: String,
+    pub repo_or_origin: String,
+    pub source: UpdateSource,
+}
+
+/// Which kind of Flatpak packages to list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FlatpakFilter {
+    #[default]
+    Apps,
+    Runtimes,
+}
+
+/// An installed Flatpak application or runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledFlatpak {
+    pub name: String,
+    pub app_id: String,
+    pub version: String,
+    pub origin: String,
+    pub size: String,
+    pub is_runtime: bool,
+}
+
+/// A Flatpak available from configured remotes (e.g. Flathub).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatpakSearchResult {
+    pub name: String,
+    pub description: String,
+    pub app_id: String,
+    pub version: String,
+    pub branch: String,
+    pub remotes: String,
+}
+
+/// Reboot recommendation status reported by `dnf5 needs-restarting --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RebootStatus {
+    pub reboot_required: bool,
+    pub packages: Vec<String>,
+}
+
+impl RebootStatus {
+    /// Returns `true` when any triggering package is a Linux kernel package
+    /// (`kernel`, `kernel-core`, `kernel-modules`, etc.).
+    pub fn has_kernel_update(&self) -> bool {
+        self.packages
+            .iter()
+            .any(|pkg| pkg.starts_with("kernel"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_kernel_package_in_reboot_status() {
+        let status = RebootStatus {
+            reboot_required: true,
+            packages: vec!["glibc".to_string(), "kernel-core".to_string()],
+        };
+        assert!(status.has_kernel_update());
+    }
+
+    #[test]
+    fn detects_plain_kernel_package() {
+        let status = RebootStatus {
+            reboot_required: true,
+            packages: vec!["kernel".to_string()],
+        };
+        assert!(status.has_kernel_update());
+    }
+
+    #[test]
+    fn ignores_non_kernel_packages() {
+        let status = RebootStatus {
+            reboot_required: true,
+            packages: vec!["glibc".to_string(), "systemd".to_string()],
+        };
+        assert!(!status.has_kernel_update());
+
+        let empty = RebootStatus::default();
+        assert!(!empty.has_kernel_update());
+    }
+}
