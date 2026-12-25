@@ -278,3 +278,169 @@ pub fn stream_command(spec: CommandSpec, logs_enabled: bool) -> impl Stream<Item
         }
     })
 }
+
+/// Runs a command to completion, streaming batched log lines through caller-
+/// supplied event constructors. Returns collected stdout when the exit code is
+/// in `valid_exit_codes`.
+///
+/// Shared by the DNF and Repositories services to avoid duplicating subprocess
+/// streaming and sudo password handling.
+pub async fn run_streaming_command<T: Send>(
+    spec: CommandSpec,
+    valid_exit_codes: &[i32],
+    logs_enabled: bool,
+    output: &mut Sender<T>,
+    make_log: impl Fn(LogStream, String) -> T + Copy + Send,
+    make_log_batch: impl Fn(Vec<LogEntry>) -> T + Copy + Send,
+) -> Result<(String, i32), String> {
+    let display = spec.display_line();
+    if logs_enabled {
+        let _ = output
+            .send(make_log(LogStream::Command, format!("$ {display}")))
+            .await;
+    }
+
+    let has_secret = spec.stdin_secret.is_some();
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .envs(spec.envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(if has_secret {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to run `{display}`: {err}"))?;
+
+    if let Some(secret) = spec.stdin_secret
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let mut payload = secret.into_bytes();
+        payload.push(b'\n');
+        let _ = stdin.write_all(&payload).await;
+        let _ = stdin.flush().await;
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+        payload.fill(0);
+    }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let mut stdout_lines = stdout.map(|s| BufReader::new(s).lines());
+    let mut stderr_lines = stderr.map(|s| BufReader::new(s).lines());
+    let mut collected_stdout = String::new();
+    let mut collected_stderr = String::new();
+    let mut batch: Vec<LogEntry> = Vec::new();
+    let mut last_flush = tokio::time::Instant::now();
+
+    while stdout_lines.is_some() || stderr_lines.is_some() {
+        let deadline = last_flush + LOG_BATCH_DELAY;
+        tokio::select! {
+            line = async {
+                match stdout_lines.as_mut() {
+                    Some(reader) => reader.next_line().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match line {
+                    Ok(Some(text)) => {
+                        collected_stdout.push_str(&text);
+                        collected_stdout.push('\n');
+                        if logs_enabled {
+                            batch.push(LogEntry { stream: LogStream::Stdout, text });
+                            if batch.len() >= LOG_BATCH_LINES {
+                                let _ = output.send(make_log_batch(std::mem::take(&mut batch))).await;
+                                last_flush = tokio::time::Instant::now();
+                            }
+                        }
+                    }
+                    Ok(None) => stdout_lines = None,
+                    Err(err) => {
+                        if logs_enabled {
+                            batch.push(LogEntry {
+                                stream: LogStream::Stderr,
+                                text: format!("stdout read error: {err}"),
+                            });
+                        }
+                        stdout_lines = None;
+                    }
+                }
+            }
+            line = async {
+                match stderr_lines.as_mut() {
+                    Some(reader) => reader.next_line().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match line {
+                    Ok(Some(text)) => {
+                        collected_stderr.push_str(&text);
+                        collected_stderr.push('\n');
+                        if logs_enabled {
+                            batch.push(LogEntry { stream: LogStream::Stderr, text });
+                            if batch.len() >= LOG_BATCH_LINES {
+                                let _ = output.send(make_log_batch(std::mem::take(&mut batch))).await;
+                                last_flush = tokio::time::Instant::now();
+                            }
+                        }
+                    }
+                    Ok(None) => stderr_lines = None,
+                    Err(err) => {
+                        if logs_enabled {
+                            batch.push(LogEntry {
+                                stream: LogStream::Stderr,
+                                text: format!("stderr read error: {err}"),
+                            });
+                        }
+                        stderr_lines = None;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline), if logs_enabled && !batch.is_empty() => {
+                let _ = output.send(make_log_batch(std::mem::take(&mut batch))).await;
+                last_flush = tokio::time::Instant::now();
+            }
+        }
+    }
+
+    if logs_enabled && !batch.is_empty() {
+        let _ = output.send(make_log_batch(batch)).await;
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|err| format!("Failed waiting on `{display}`: {err}"))?;
+    let code = status.code().unwrap_or(-1);
+
+    if valid_exit_codes.contains(&code) {
+        if logs_enabled {
+            let _ = output
+                .send(make_log(
+                    LogStream::Success,
+                    format!("Finished `{display}` (exit {code})"),
+                ))
+                .await;
+        }
+        Ok((collected_stdout, code))
+    } else {
+        let detail = collected_stderr.trim();
+        let msg = if detail.is_empty() {
+            format!("Exited `{display}` (exit {code})")
+        } else {
+            format!("Exited `{display}` (exit {code}): {detail}")
+        };
+        if logs_enabled {
+            let _ = output
+                .send(make_log(LogStream::Error, msg.clone()))
+                .await;
+        }
+        Err(msg)
+    }
+}

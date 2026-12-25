@@ -5,15 +5,19 @@ use crate::core::config::AppConfig;
 use crate::core::distro::ToolAvailability;
 use crate::core::paths::AppPaths;
 use crate::core::runner::{self, CommandSpec, LogStream, RunnerEvent};
+use crate::services::dnf::{self, DnfEvent};
 use crate::services::flatpak::{self, FlatpakEvent};
 use crate::services::models::{FlatpakFilter, UpdateSource};
+use crate::services::repos::{self, ReposEvent};
 use crate::services::updates::{self, UpdateEvent};
 use crate::theme::engine::{self, ResolvedColors};
 use crate::theme::ThemeConfig;
 use crate::ui::auth_modal::{self, PendingAction, PendingAuth};
+use crate::ui::dnf_view::{self, DnfState};
 use crate::ui::flatpak_view::{self, FlatpakState};
 use crate::ui::log_drawer::{self, LogEntry};
 use crate::ui::reboot_banner;
+use crate::ui::repos_view::{self, ReposState};
 use crate::ui::settings_view::{self, SettingsState};
 use crate::ui::sidebar::{self, NavTab};
 use crate::ui::updates_view::{self, UpdatesState};
@@ -31,6 +35,8 @@ pub struct App {
     settings_state: SettingsState,
     updates_state: UpdatesState,
     flatpak_state: FlatpakState,
+    dnf_state: DnfState,
+    repos_state: ReposState,
     pending_auth: Option<PendingAuth>,
     last_auth_request: Option<(PendingAction, String)>,
     active_update_streams: usize,
@@ -52,6 +58,10 @@ pub enum Message {
     UpdateOrchestrator(UpdateEvent),
     Flatpak(flatpak_view::Message),
     FlatpakEvent(FlatpakEvent),
+    Dnf(dnf_view::Message),
+    DnfEvent(DnfEvent),
+    Repos(repos_view::Message),
+    ReposEvent(ReposEvent),
     Auth(auth_modal::Message),
     DismissRebootBanner,
 }
@@ -144,6 +154,8 @@ impl App {
             settings_state,
             updates_state: UpdatesState::default(),
             flatpak_state: FlatpakState::default(),
+            dnf_state: DnfState::default(),
+            repos_state: ReposState::default(),
             pending_auth: None,
             last_auth_request: None,
             active_update_streams: 0,
@@ -167,7 +179,7 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectTab(tab) => {
-                if tab.is_fedora_only() && !self.tools.has_dnf5() {
+                if !tab.is_available(self.tools.has_dnf5(), self.tools.flatpak.is_some()) {
                     return Task::none();
                 }
                 self.active_tab = tab;
@@ -177,6 +189,29 @@ impl App {
                     && !self.flatpak_state.loading_installed
                 {
                     return self.load_flatpak_installed(FlatpakFilter::Apps);
+                }
+                if tab == NavTab::Dnf
+                    && self.tools.has_dnf5()
+                    && !self.dnf_state.loaded
+                    && !self.dnf_state.loading
+                {
+                    return self.load_dnf_installed();
+                }
+                if tab == NavTab::Repos {
+                    let mut tasks = Vec::new();
+                    if self.tools.has_dnf5()
+                        && !self.repos_state.dnf_loaded
+                        && !self.repos_state.dnf_loading
+                    {
+                        tasks.push(self.load_dnf_repos());
+                    }
+                    if self.tools.flatpak.is_some()
+                        && !self.repos_state.flatpak_loaded
+                        && !self.repos_state.flatpak_loading
+                    {
+                        tasks.push(self.load_flatpak_remotes());
+                    }
+                    return Task::batch(tasks);
                 }
                 Task::none()
             }
@@ -339,7 +374,7 @@ impl App {
                                 run_fwupd,
                             };
                             let includes_kernel = run_dnf && self.dnf_includes_kernel();
-                            self.last_auth_request = Some((action, summary.clone()));
+                            self.last_auth_request = Some((action.clone(), summary.clone()));
                             self.pending_auth = Some(
                                 PendingAuth::new(action, summary)
                                     .with_kernel(includes_kernel),
@@ -384,7 +419,7 @@ impl App {
                             );
                             let action = PendingAction::UpdateSection(UpdateSource::Dnf);
                             let includes_kernel = self.dnf_includes_kernel();
-                            self.last_auth_request = Some((action, summary.clone()));
+                            self.last_auth_request = Some((action.clone(), summary.clone()));
                             self.pending_auth = Some(
                                 PendingAuth::new(action, summary).with_kernel(includes_kernel),
                             );
@@ -397,7 +432,7 @@ impl App {
                                 if count == 1 { "" } else { "s" }
                             );
                             let action = PendingAction::UpdateSection(UpdateSource::Firmware);
-                            self.last_auth_request = Some((action, summary.clone()));
+                            self.last_auth_request = Some((action.clone(), summary.clone()));
                             self.pending_auth = Some(PendingAuth::new(action, summary));
                             Task::none()
                         }
@@ -429,40 +464,118 @@ impl App {
                     if pending_ref.password.is_empty() {
                         return Task::none();
                     }
-                    let action = pending_ref.action;
+                    let action = pending_ref.action.clone();
                     let Some(mut pending) = self.pending_auth.take() else {
                         return Task::none();
                     };
                     let password = std::mem::take(&mut pending.password);
-                    self.updates_state.error_message = None;
-
-                    self.begin_update_operation(1);
                     let logs_enabled = self.config.logs_enabled;
+
                     match action {
                         PendingAction::UpdateAll {
                             run_dnf,
                             run_flatpak,
                             run_fwupd,
-                        } => Task::run(
-                            updates::update_all(
-                                self.tools.clone(),
-                                run_dnf,
-                                run_flatpak,
-                                run_fwupd,
-                                Some(password),
-                                logs_enabled,
-                            ),
-                            Message::UpdateOrchestrator,
-                        ),
-                        PendingAction::UpdateSection(source) => Task::run(
-                            updates::update_section(
-                                source,
-                                self.tools.clone(),
-                                Some(password),
-                                logs_enabled,
-                            ),
-                            Message::UpdateOrchestrator,
-                        ),
+                        } => {
+                            self.updates_state.error_message = None;
+                            self.begin_update_operation(1);
+                            Task::run(
+                                updates::update_all(
+                                    self.tools.clone(),
+                                    run_dnf,
+                                    run_flatpak,
+                                    run_fwupd,
+                                    Some(password),
+                                    logs_enabled,
+                                ),
+                                Message::UpdateOrchestrator,
+                            )
+                        }
+                        PendingAction::UpdateSection(source) => {
+                            self.updates_state.error_message = None;
+                            self.begin_update_operation(1);
+                            Task::run(
+                                updates::update_section(
+                                    source,
+                                    self.tools.clone(),
+                                    Some(password),
+                                    logs_enabled,
+                                ),
+                                Message::UpdateOrchestrator,
+                            )
+                        }
+                        PendingAction::DnfInstall { name } => {
+                            if self.dnf_state.operation_running {
+                                return Task::none();
+                            }
+                            self.dnf_state.operation_running = true;
+                            self.dnf_state.error_message = None;
+                            self.open_log_drawer_if_enabled();
+                            Task::run(
+                                dnf::stream_install(name, password, logs_enabled),
+                                Message::DnfEvent,
+                            )
+                        }
+                        PendingAction::DnfRemove { name } => {
+                            if self.dnf_state.operation_running {
+                                return Task::none();
+                            }
+                            self.dnf_state.operation_running = true;
+                            self.dnf_state.error_message = None;
+                            self.open_log_drawer_if_enabled();
+                            Task::run(
+                                dnf::stream_remove(name, password, logs_enabled),
+                                Message::DnfEvent,
+                            )
+                        }
+                        PendingAction::DnfAutoremove => {
+                            if self.dnf_state.operation_running {
+                                return Task::none();
+                            }
+                            self.dnf_state.operation_running = true;
+                            self.dnf_state.error_message = None;
+                            self.open_log_drawer_if_enabled();
+                            Task::run(
+                                dnf::stream_autoremove(password, logs_enabled),
+                                Message::DnfEvent,
+                            )
+                        }
+                        PendingAction::RepoToggle { id, enable } => {
+                            if self.repos_state.operation_running {
+                                return Task::none();
+                            }
+                            self.repos_state.operation_running = true;
+                            self.repos_state.error_message = None;
+                            self.open_log_drawer_if_enabled();
+                            Task::run(
+                                repos::stream_toggle_repo(id, enable, password, logs_enabled),
+                                Message::ReposEvent,
+                            )
+                        }
+                        PendingAction::CoprEnable { repo } => {
+                            if self.repos_state.operation_running {
+                                return Task::none();
+                            }
+                            self.repos_state.operation_running = true;
+                            self.repos_state.error_message = None;
+                            self.open_log_drawer_if_enabled();
+                            Task::run(
+                                repos::stream_copr_enable(repo, password, logs_enabled),
+                                Message::ReposEvent,
+                            )
+                        }
+                        PendingAction::CoprRemove { repo } => {
+                            if self.repos_state.operation_running {
+                                return Task::none();
+                            }
+                            self.repos_state.operation_running = true;
+                            self.repos_state.error_message = None;
+                            self.open_log_drawer_if_enabled();
+                            Task::run(
+                                repos::stream_copr_remove(repo, password, logs_enabled),
+                                Message::ReposEvent,
+                            )
+                        }
                     }
                 }
             },
@@ -532,7 +645,7 @@ impl App {
                         self.updates_state.error_message = Some(message.clone());
                         if let Some((action, summary)) = self.last_auth_request.clone() {
                             let includes_kernel = matches!(
-                                action,
+                                &action,
                                 PendingAction::UpdateSection(UpdateSource::Dnf)
                                     | PendingAction::UpdateAll { run_dnf: true, .. }
                             ) && self.dnf_includes_kernel();
@@ -560,6 +673,10 @@ impl App {
             }
             Message::Flatpak(flatpak_msg) => self.handle_flatpak_message(flatpak_msg),
             Message::FlatpakEvent(event) => self.handle_flatpak_event(event),
+            Message::Dnf(dnf_msg) => self.handle_dnf_message(dnf_msg),
+            Message::DnfEvent(event) => self.handle_dnf_event(event),
+            Message::Repos(repos_msg) => self.handle_repos_message(repos_msg),
+            Message::ReposEvent(event) => self.handle_repos_event(event),
             Message::DismissRebootBanner => {
                 self.updates_state.reboot_dismissed = true;
                 Task::none()
@@ -571,6 +688,7 @@ impl App {
         let nav_rail = sidebar::view(
             self.active_tab,
             self.tools.has_dnf5(),
+            self.tools.flatpak.is_some(),
             &self.config.theme,
             Message::SelectTab,
         );
@@ -668,6 +786,24 @@ impl App {
             );
         }
 
+        if self.active_tab == NavTab::Dnf {
+            return dnf_view::view(
+                &self.dnf_state,
+                &self.tools,
+                &self.config.theme,
+                Message::Dnf,
+            );
+        }
+
+        if self.active_tab == NavTab::Repos {
+            return repos_view::view(
+                &self.repos_state,
+                &self.tools,
+                &self.config.theme,
+                Message::Repos,
+            );
+        }
+
         let colors = ResolvedColors::from_config(&self.config.theme);
 
         let (subtitle, phase_note) = match self.active_tab {
@@ -676,14 +812,8 @@ impl App {
                 "Scheduled for Phase 3 (batched pkexec orchestration & reboot banner).",
             ),
             NavTab::Flatpak => unreachable!("Flatpak view handled above"),
-            NavTab::Dnf => (
-                "Fedora DNF5 package library",
-                "Scheduled for Phase 5 (repoquery, search, install, remove).",
-            ),
-            NavTab::Repos => (
-                "Repositories and Copr management",
-                "Scheduled for Phase 5 (repolist, copr, .repo URL importer).",
-            ),
+            NavTab::Dnf => unreachable!("DNF view handled above"),
+            NavTab::Repos => unreachable!("Repos view handled above"),
             NavTab::Downloads => (
                 "Multi-connection downloads & video grabber",
                 "Scheduled for Phase 6 (aria2c, yt-dlp/ffmpeg, persistent queue).",
@@ -987,7 +1117,419 @@ impl App {
                 }
                 Task::none()
             }
+            FlatpakEvent::RemotesLoaded(result) => {
+                self.repos_state.flatpak_loading = false;
+                self.repos_state.flatpak_loaded = true;
+                match result {
+                    Ok(remotes) => {
+                        self.repos_state.flatpak_remotes = remotes;
+                        self.repos_state.error_message = None;
+                    }
+                    Err(err) => {
+                        self.repos_state.error_message = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            FlatpakEvent::RemoteOperationFinished(result) => {
+                self.repos_state.operation_running = false;
+                match result {
+                    Ok(()) => {
+                        self.repos_state.error_message = None;
+                    }
+                    Err(err) => {
+                        self.repos_state.error_message = Some(err);
+                    }
+                }
+                Task::none()
+            }
         }
+    }
+
+    fn open_log_drawer_if_enabled(&mut self) {
+        if self.config.logs_enabled && !self.config.log_drawer_open {
+            self.config.log_drawer_open = true;
+            self.persist_config();
+        }
+    }
+
+    fn load_dnf_installed(&mut self) -> Task<Message> {
+        if self.dnf_state.loading {
+            return Task::none();
+        }
+        self.dnf_state.loading = true;
+        self.dnf_state.error_message = None;
+        let logs_enabled = self.config.logs_enabled;
+        Task::run(
+            dnf::stream_installed(logs_enabled),
+            Message::DnfEvent,
+        )
+    }
+
+    fn load_dnf_repos(&mut self) -> Task<Message> {
+        if self.repos_state.dnf_loading {
+            return Task::none();
+        }
+        self.repos_state.dnf_loading = true;
+        self.repos_state.error_message = None;
+        let logs_enabled = self.config.logs_enabled;
+        Task::run(
+            repos::stream_dnf_repos(logs_enabled),
+            Message::ReposEvent,
+        )
+    }
+
+    fn load_flatpak_remotes(&mut self) -> Task<Message> {
+        if self.repos_state.flatpak_loading {
+            return Task::none();
+        }
+        self.repos_state.flatpak_loading = true;
+        self.repos_state.error_message = None;
+        let logs_enabled = self.config.logs_enabled;
+        Task::run(
+            flatpak::stream_remotes(logs_enabled),
+            Message::FlatpakEvent,
+        )
+    }
+
+    fn request_privileged_action(&mut self, action: PendingAction, summary: String, kernel: bool) {
+        self.last_auth_request = Some((action.clone(), summary.clone()));
+        self.pending_auth = Some(PendingAuth::new(action, summary).with_kernel(kernel));
+    }
+
+    fn handle_dnf_message(&mut self, message: dnf_view::Message) -> Task<Message> {
+        match message {
+            dnf_view::Message::Refresh => {
+                if self.dnf_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                self.load_dnf_installed()
+            }
+            dnf_view::Message::Autoremove => {
+                if self.dnf_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                let action = PendingAction::DnfAutoremove;
+                let summary = "Remove unused DNF packages with autoremove?".to_string();
+                self.request_privileged_action(action, summary, false);
+                Task::none()
+            }
+            dnf_view::Message::SearchQueryChanged(query) => {
+                self.dnf_state.search_query = query;
+                Task::none()
+            }
+            dnf_view::Message::SubmitSearch => {
+                if self.dnf_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                let query = self.dnf_state.search_query.trim().to_string();
+                if query.is_empty() {
+                    return Task::none();
+                }
+                self.dnf_state.search_mode = true;
+                self.dnf_state.searching = true;
+                self.dnf_state.search_performed = false;
+                self.dnf_state.search_results.clear();
+                self.dnf_state.error_message = None;
+                let logs_enabled = self.config.logs_enabled;
+                Task::run(
+                    dnf::stream_search(query, logs_enabled),
+                    Message::DnfEvent,
+                )
+            }
+            dnf_view::Message::ClearSearch => {
+                self.dnf_state.search_mode = false;
+                self.dnf_state.searching = false;
+                self.dnf_state.search_performed = false;
+                self.dnf_state.search_results.clear();
+                self.dnf_state.search_query.clear();
+                self.dnf_state.error_message = None;
+                Task::none()
+            }
+            dnf_view::Message::Install { name } => {
+                if self.dnf_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                let kernel = name.starts_with("kernel");
+                let action = PendingAction::DnfInstall { name: name.clone() };
+                let summary = format!("Install DNF package `{name}`?");
+                self.request_privileged_action(action, summary, kernel);
+                Task::none()
+            }
+            dnf_view::Message::Remove { name } => {
+                if self.dnf_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                let action = PendingAction::DnfRemove { name: name.clone() };
+                let summary = format!("Remove DNF package `{name}`?");
+                self.request_privileged_action(action, summary, false);
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_dnf_event(&mut self, event: DnfEvent) -> Task<Message> {
+        match event {
+            DnfEvent::Log { stream, text } => {
+                if self.config.logs_enabled {
+                    self.push_log(stream, text);
+                    log_scroll_task()
+                } else {
+                    Task::none()
+                }
+            }
+            DnfEvent::LogBatch(entries) => {
+                if self.config.logs_enabled {
+                    self.push_log_batch(entries);
+                    log_scroll_task()
+                } else {
+                    Task::none()
+                }
+            }
+            DnfEvent::InstalledLoaded(result) => {
+                self.dnf_state.loading = false;
+                self.dnf_state.loaded = true;
+                match result {
+                    Ok(packages) => {
+                        self.dnf_state.installed = packages;
+                        self.dnf_state.error_message = None;
+                    }
+                    Err(err) => {
+                        self.dnf_state.error_message = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            DnfEvent::SearchDone(result) => {
+                self.dnf_state.searching = false;
+                self.dnf_state.search_performed = true;
+                match result {
+                    Ok(results) => {
+                        self.dnf_state.search_results = results;
+                    }
+                    Err(err) => {
+                        self.dnf_state.search_results.clear();
+                        self.dnf_state.error_message = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            DnfEvent::OperationFinished(result) => {
+                self.dnf_state.operation_running = false;
+                match result {
+                    Ok(()) => {
+                        self.dnf_state.error_message = None;
+                        self.last_auth_request = None;
+                    }
+                    Err(err) => {
+                        if self.reopen_auth_on_failure(&err) {
+                            self.dnf_state.error_message = None;
+                        } else {
+                            self.dnf_state.error_message = Some(err);
+                        }
+                    }
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_repos_message(&mut self, message: repos_view::Message) -> Task<Message> {
+        let logs_enabled = self.config.logs_enabled;
+        match message {
+            repos_view::Message::RefreshDnf => {
+                if self.repos_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                self.load_dnf_repos()
+            }
+            repos_view::Message::RefreshFlatpakRemotes => {
+                if self.repos_state.is_busy() || self.tools.flatpak.is_none() {
+                    return Task::none();
+                }
+                self.load_flatpak_remotes()
+            }
+            repos_view::Message::DnfFilterChanged(query) => {
+                self.repos_state.dnf_filter = query;
+                Task::none()
+            }
+            repos_view::Message::CoprInputChanged(value) => {
+                self.repos_state.copr_input = value;
+                Task::none()
+            }
+            repos_view::Message::EnableCopr => {
+                if self.repos_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                let project = match repos::validate_copr_project(&self.repos_state.copr_input) {
+                    Ok(project) => project,
+                    Err(err) => {
+                        self.repos_state.error_message = Some(err);
+                        return Task::none();
+                    }
+                };
+                let action = PendingAction::CoprEnable {
+                    repo: project.clone(),
+                };
+                let summary = format!("Enable Copr repository `{project}`?");
+                self.request_privileged_action(action, summary, false);
+                Task::none()
+            }
+            repos_view::Message::RemoveCopr { id } => {
+                if self.repos_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                let display = repos::extract_copr_repo(&id).unwrap_or_else(|| id.clone());
+                let action = PendingAction::CoprRemove { repo: id };
+                let summary = format!("Remove Copr repository `{display}`?");
+                self.request_privileged_action(action, summary, false);
+                Task::none()
+            }
+            repos_view::Message::ToggleDnfRepo { id, enabled } => {
+                if self.repos_state.is_busy() || !self.tools.has_dnf5() {
+                    return Task::none();
+                }
+                let verb = if enabled { "Enable" } else { "Disable" };
+                let action = PendingAction::RepoToggle {
+                    id: id.clone(),
+                    enable: enabled,
+                };
+                let summary = format!("{verb} DNF repository `{id}`?");
+                self.request_privileged_action(action, summary, false);
+                Task::none()
+            }
+            repos_view::Message::AddFlathub => {
+                if self.repos_state.is_busy() || self.tools.flatpak.is_none() {
+                    return Task::none();
+                }
+                self.repos_state.operation_running = true;
+                self.repos_state.error_message = None;
+                self.open_log_drawer_if_enabled();
+                if let Some(remote) = self.repos_state.flathub_remote()
+                    && !remote.enabled
+                {
+                    let name = remote.name.clone();
+                    return Task::run(
+                        flatpak::stream_toggle_remote(name, true, logs_enabled),
+                        Message::FlatpakEvent,
+                    );
+                }
+                Task::run(
+                    flatpak::stream_add_flathub(logs_enabled),
+                    Message::FlatpakEvent,
+                )
+            }
+            repos_view::Message::AddFlathubBeta => {
+                if self.repos_state.is_busy() || self.tools.flatpak.is_none() {
+                    return Task::none();
+                }
+                self.repos_state.operation_running = true;
+                self.repos_state.error_message = None;
+                self.open_log_drawer_if_enabled();
+                Task::run(
+                    flatpak::stream_add_flathub_beta(logs_enabled),
+                    Message::FlatpakEvent,
+                )
+            }
+            repos_view::Message::ToggleFlatpakRemote { name, enabled } => {
+                if self.repos_state.is_busy() || self.tools.flatpak.is_none() {
+                    return Task::none();
+                }
+                self.repos_state.operation_running = true;
+                self.repos_state.error_message = None;
+                self.open_log_drawer_if_enabled();
+                Task::run(
+                    flatpak::stream_toggle_remote(name, enabled, logs_enabled),
+                    Message::FlatpakEvent,
+                )
+            }
+            repos_view::Message::RemoveFlatpakRemote { name } => {
+                if self.repos_state.is_busy() || self.tools.flatpak.is_none() {
+                    return Task::none();
+                }
+                self.repos_state.operation_running = true;
+                self.repos_state.error_message = None;
+                self.open_log_drawer_if_enabled();
+                Task::run(
+                    flatpak::stream_delete_remote(name, logs_enabled),
+                    Message::FlatpakEvent,
+                )
+            }
+        }
+    }
+
+    fn handle_repos_event(&mut self, event: ReposEvent) -> Task<Message> {
+        match event {
+            ReposEvent::Log { stream, text } => {
+                if self.config.logs_enabled {
+                    self.push_log(stream, text);
+                    log_scroll_task()
+                } else {
+                    Task::none()
+                }
+            }
+            ReposEvent::LogBatch(entries) => {
+                if self.config.logs_enabled {
+                    self.push_log_batch(entries);
+                    log_scroll_task()
+                } else {
+                    Task::none()
+                }
+            }
+            ReposEvent::DnfReposLoaded(result) => {
+                self.repos_state.dnf_loading = false;
+                self.repos_state.dnf_loaded = true;
+                match result {
+                    Ok(repos) => {
+                        self.repos_state.dnf_repos = repos;
+                        self.repos_state.error_message = None;
+                    }
+                    Err(err) => {
+                        self.repos_state.error_message = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            ReposEvent::OperationFinished(result) => {
+                self.repos_state.operation_running = false;
+                match result {
+                    Ok(()) => {
+                        self.repos_state.error_message = None;
+                        self.last_auth_request = None;
+                    }
+                    Err(err) => {
+                        if self.reopen_auth_on_failure(&err) {
+                            self.repos_state.error_message = None;
+                        } else {
+                            self.repos_state.error_message = Some(err);
+                        }
+                    }
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn reopen_auth_on_failure(&mut self, err: &str) -> bool {
+        if !is_sudo_auth_failure(err) {
+            return false;
+        }
+        let Some((action, summary)) = self.last_auth_request.clone() else {
+            return false;
+        };
+        let includes_kernel = match &action {
+            PendingAction::UpdateSection(UpdateSource::Dnf)
+            | PendingAction::UpdateAll { run_dnf: true, .. } => self.dnf_includes_kernel(),
+            PendingAction::DnfInstall { name } => name.starts_with("kernel"),
+            _ => false,
+        };
+        let mut pending =
+            PendingAuth::new(action, summary).with_kernel(includes_kernel);
+        pending.error = Some(
+            "Incorrect sudo password — please try again.".to_string(),
+        );
+        self.pending_auth = Some(pending);
+        true
     }
 
     fn persist_config(&mut self) {
@@ -1004,6 +1546,16 @@ impl App {
 
 fn log_scroll_task() -> Task<Message> {
     iced::widget::operation::snap_to_end::<Message>(log_drawer::LOG_SCROLL_ID)
+}
+
+fn is_sudo_auth_failure(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("incorrect password")
+        || lower.contains("sorry, try again")
+        || lower.contains("authentication failure")
+        || lower.contains("a password is required")
+        || lower.contains("no password was provided")
+        || lower.contains("not in the sudoers")
 }
 
 fn update_all_summary(

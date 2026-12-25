@@ -38,8 +38,13 @@ impl NavTab {
         }
     }
 
-    pub const fn is_fedora_only(self) -> bool {
-        matches!(self, Self::Dnf | Self::Repos)
+    /// Returns whether this tab can be accessed with the detected CLI tools.
+    pub const fn is_available(self, has_dnf5: bool, has_flatpak: bool) -> bool {
+        match self {
+            Self::Dnf => has_dnf5,
+            Self::Repos => has_dnf5 || has_flatpak,
+            _ => true,
+        }
     }
 
     pub const fn all() -> [Self; 6] {
@@ -60,6 +65,7 @@ impl NavTab {
 pub fn view<'a, Message: Clone + 'a>(
     active: NavTab,
     has_dnf5: bool,
+    has_flatpak: bool,
     theme_cfg: &'a ThemeConfig,
     on_select: impl Fn(NavTab) -> Message + 'a,
 ) -> Element<'a, Message> {
@@ -86,7 +92,7 @@ pub fn view<'a, Message: Clone + 'a>(
         if tab == NavTab::Settings {
             continue;
         }
-        if tab.is_fedora_only() && !has_dnf5 {
+        if !tab.is_available(has_dnf5, has_flatpak) {
             continue;
         }
         primary_nav = primary_nav.push(nav_button(tab, tab == active, theme_cfg, on_select(tab)));

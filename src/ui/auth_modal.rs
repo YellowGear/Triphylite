@@ -6,7 +6,7 @@ use crate::theme::engine::{self, ResolvedColors};
 use crate::theme::ThemeConfig;
 
 /// The privileged operation awaiting user confirmation and sudo credentials.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
     UpdateAll {
         run_dnf: bool,
@@ -14,6 +14,23 @@ pub enum PendingAction {
         run_fwupd: bool,
     },
     UpdateSection(UpdateSource),
+    DnfInstall {
+        name: String,
+    },
+    DnfRemove {
+        name: String,
+    },
+    DnfAutoremove,
+    RepoToggle {
+        id: String,
+        enable: bool,
+    },
+    CoprEnable {
+        repo: String,
+    },
+    CoprRemove {
+        repo: String,
+    },
 }
 
 /// Modal state for in-app Yes/No confirmation plus sudo password entry.
@@ -93,7 +110,7 @@ pub fn view<'a, M: Clone + 'a>(
     }
 
     let mut form = column![
-        text("Confirm Privileged Update")
+        text("Confirm Privileged Action")
             .size(16)
             .color(colors.text_primary),
         text(&pending.summary).size(13).color(colors.text_muted),

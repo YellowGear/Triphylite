@@ -29,7 +29,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            log_drawer_open: true,
+            log_drawer_open: false,
             max_log_lines: 1000,
             logs_enabled: true,
             theme: ThemeConfig::default(),
@@ -115,6 +115,13 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_config_collapses_log_drawer_and_uses_amber_theme() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.log_drawer_open);
+        assert_eq!(cfg.theme.preset_name, "Amber Mineral");
+    }
 
     #[test]
     fn loads_legacy_config_without_theme() {

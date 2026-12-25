@@ -9,7 +9,8 @@ use tokio::process::Command;
 
 use crate::core::runner::{CommandSpec, LogEntry, LogStream};
 use crate::services::models::{
-    FlatpakFilter, FlatpakSearchResult, InstalledFlatpak, PendingUpdate, UpdateSource,
+    FlatpakFilter, FlatpakRemote, FlatpakSearchResult, InstalledFlatpak, PendingUpdate,
+    UpdateSource,
 };
 
 const LOG_BATCH_LINES: usize = 25;
@@ -29,6 +30,8 @@ pub enum FlatpakEvent {
     },
     SearchDone(Result<Vec<FlatpakSearchResult>, String>),
     OperationFinished(Result<(), String>),
+    RemotesLoaded(Result<Vec<FlatpakRemote>, String>),
+    RemoteOperationFinished(Result<(), String>),
 }
 
 /// Returns the `CommandSpec` for checking Flatpak updates (unprivileged).
@@ -94,6 +97,61 @@ pub fn uninstall_spec(app_id: &str) -> CommandSpec {
 /// Returns the `CommandSpec` for removing unused Flatpak runtimes.
 pub fn uninstall_unused_spec() -> CommandSpec {
     CommandSpec::new("flatpak", ["uninstall", "--unused", "-y"])
+}
+
+/// Returns the `CommandSpec` for listing configured Flatpak remotes (including disabled).
+pub fn list_remotes_spec() -> CommandSpec {
+    CommandSpec::new(
+        "flatpak",
+        [
+            "remotes",
+            "--show-disabled",
+            "--columns=name,title,url,options",
+        ],
+    )
+}
+
+/// Returns the `CommandSpec` for adding the Flathub remote.
+pub fn add_flathub_spec() -> CommandSpec {
+    CommandSpec::new(
+        "flatpak",
+        [
+            "remote-add",
+            "--if-not-exists",
+            "flathub",
+            "https://dl.flathub.org/repo/flathub.flatpakrepo",
+        ],
+    )
+}
+
+/// Returns the `CommandSpec` for adding the Flathub Beta remote.
+pub fn add_flathub_beta_spec() -> CommandSpec {
+    CommandSpec::new(
+        "flatpak",
+        [
+            "remote-add",
+            "--if-not-exists",
+            "flathub-beta",
+            "https://flathub.org/beta-repo/flathub-beta.flatpakrepo",
+        ],
+    )
+}
+
+/// Returns the `CommandSpec` for enabling or disabling a Flatpak remote.
+pub fn toggle_remote_spec(name: &str, enabled: bool) -> CommandSpec {
+    CommandSpec::new(
+        "flatpak",
+        [
+            "remote-modify",
+            if enabled { "--enable" } else { "--disable" },
+            name,
+        ],
+    )
+}
+
+/// Returns the `CommandSpec` for deleting a Flatpak remote.
+pub fn delete_remote_spec(name: &str) -> CommandSpec {
+    CommandSpec::new("flatpak", ["remote-delete", "--force", name])
 }
 
 /// Parses the stdout of `flatpak remote-ls --updates --columns=name,application,version,branch,origin`.
@@ -234,6 +292,43 @@ pub fn parse_search_results(output: &str) -> Vec<FlatpakSearchResult> {
     }
 
     results
+}
+
+/// Parses `flatpak remotes --show-disabled --columns=name,title,url,options`.
+///
+/// A remote is considered enabled when its options do not contain `disabled`.
+pub fn parse_flatpak_remotes(output: &str) -> Vec<FlatpakRemote> {
+    let mut remotes = Vec::new();
+    for raw_line in output.lines() {
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = raw_line.split('\t').map(str::trim).collect();
+        let name = cols.first().copied().unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let title = cols.get(1).copied().unwrap_or("");
+        if name.eq_ignore_ascii_case("Name")
+            && (title.eq_ignore_ascii_case("Title") || title.is_empty())
+        {
+            continue;
+        }
+        let options = cols.get(3).copied().unwrap_or("").to_string();
+        let enabled = !options.contains("disabled");
+        remotes.push(FlatpakRemote {
+            name: name.to_string(),
+            title: if title.is_empty() {
+                name.to_string()
+            } else {
+                title.to_string()
+            },
+            url: cols.get(2).copied().unwrap_or("").to_string(),
+            options,
+            enabled,
+        });
+    }
+    remotes
 }
 
 async fn flush_log_batch(output: &mut Sender<FlatpakEvent>, batch: &mut Vec<LogEntry>) {
@@ -527,6 +622,59 @@ pub fn stream_uninstall_unused(
     mutation_stream(uninstall_unused_spec(), filter, logs_enabled)
 }
 
+async fn emit_remotes(logs_enabled: bool, output: &mut Sender<FlatpakEvent>) {
+    let result = run_command_streaming(list_remotes_spec(), logs_enabled, output)
+        .await
+        .map(|(stdout, _)| parse_flatpak_remotes(&stdout));
+    let _ = output.send(FlatpakEvent::RemotesLoaded(result)).await;
+}
+
+/// Lists configured Flatpak remotes and emits [`FlatpakEvent::RemotesLoaded`].
+pub fn stream_remotes(logs_enabled: bool) -> impl Stream<Item = FlatpakEvent> {
+    stream::channel(64, async move |mut output| {
+        emit_remotes(logs_enabled, &mut output).await;
+    })
+}
+
+fn remote_mutation_stream(spec: CommandSpec, logs_enabled: bool) -> impl Stream<Item = FlatpakEvent> {
+    stream::channel(64, async move |mut output| {
+        let result = run_command_streaming(spec, logs_enabled, &mut output)
+            .await
+            .map(|_| ());
+        let _ = output
+            .send(FlatpakEvent::RemoteOperationFinished(result))
+            .await;
+        emit_remotes(logs_enabled, &mut output).await;
+    })
+}
+
+/// Adds the Flathub remote, then refreshes remotes.
+pub fn stream_add_flathub(logs_enabled: bool) -> impl Stream<Item = FlatpakEvent> {
+    remote_mutation_stream(add_flathub_spec(), logs_enabled)
+}
+
+/// Adds the Flathub Beta remote, then refreshes remotes.
+pub fn stream_add_flathub_beta(logs_enabled: bool) -> impl Stream<Item = FlatpakEvent> {
+    remote_mutation_stream(add_flathub_beta_spec(), logs_enabled)
+}
+
+/// Enables or disables a Flatpak remote, then refreshes remotes.
+pub fn stream_toggle_remote(
+    name: String,
+    enabled: bool,
+    logs_enabled: bool,
+) -> impl Stream<Item = FlatpakEvent> {
+    remote_mutation_stream(toggle_remote_spec(&name, enabled), logs_enabled)
+}
+
+/// Deletes a Flatpak remote, then refreshes remotes.
+pub fn stream_delete_remote(
+    name: String,
+    logs_enabled: bool,
+) -> impl Stream<Item = FlatpakEvent> {
+    remote_mutation_stream(delete_remote_spec(&name), logs_enabled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +742,28 @@ mod tests {
         assert_eq!(parsed[1].name, "GIMP");
         assert_eq!(parsed[1].app_id, "org.gimp.GIMP");
         assert_eq!(parsed[1].remotes, "flathub,beta");
+    }
+
+    #[test]
+    fn parses_flatpak_remotes_with_disabled_state() {
+        let sample = "flathub\tFlathub\thttps://dl.flathub.org/repo/\tsystem\n\
+                      flathub-beta\tFlathub Beta\thttps://flathub.org/beta-repo/\tsystem,disabled\n";
+        let parsed = parse_flatpak_remotes(sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            FlatpakRemote {
+                name: "flathub".to_string(),
+                title: "Flathub".to_string(),
+                url: "https://dl.flathub.org/repo/".to_string(),
+                options: "system".to_string(),
+                enabled: true,
+            }
+        );
+        assert_eq!(parsed[1].name, "flathub-beta");
+        assert_eq!(parsed[1].title, "Flathub Beta");
+        assert_eq!(parsed[1].options, "system,disabled");
+        assert!(!parsed[1].enabled);
     }
 
     #[test]

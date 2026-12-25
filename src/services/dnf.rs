@@ -1,7 +1,12 @@
+use iced::futures::channel::mpsc::Sender;
+use iced::futures::{SinkExt, Stream};
+use iced::stream;
 use serde::Deserialize;
 
-use crate::core::runner::CommandSpec;
-use crate::services::models::{PendingUpdate, RebootStatus, UpdateSource};
+use crate::core::runner::{self, CommandSpec, LogEntry, LogStream};
+use crate::services::models::{
+    DnfPackage, DnfSearchResult, PendingUpdate, RebootStatus, UpdateSource,
+};
 
 /// Returns the `CommandSpec` for checking DNF5 updates
 /// (`dnf5 check-upgrade --json --assumeno --quiet`). `--assumeno` plus
@@ -152,6 +157,235 @@ pub fn parse_needs_restarting_json(output: &str) -> Result<RebootStatus, String>
     Ok(status)
 }
 
+/// Returns the `CommandSpec` for listing installed DNF5 packages (unprivileged).
+pub fn list_installed_spec() -> CommandSpec {
+    CommandSpec::new(
+        "dnf5",
+        [
+            "repoquery",
+            "--installed",
+            "--qf",
+            "%{name}\t%{arch}\t%{evr}\t%{from_repo}\n",
+        ],
+    )
+    .with_env("DNF5_FORCE_INTERACTIVE", "0")
+}
+
+/// Returns the `CommandSpec` for searching DNF5 repositories (unprivileged).
+pub fn search_spec(query: &str) -> CommandSpec {
+    CommandSpec::new("dnf5", ["search", "--quiet", query])
+        .with_env("DNF5_FORCE_INTERACTIVE", "0")
+}
+
+/// Returns the `CommandSpec` for installing a DNF5 package via `sudo -S`.
+pub fn install_spec(password: impl Into<String>, pkg_name: &str) -> CommandSpec {
+    CommandSpec::new(
+        "sudo",
+        [
+            "-S",
+            "-p",
+            "",
+            "dnf5",
+            "install",
+            "-y",
+            "--setopt=max_parallel_downloads=10",
+            "--setopt=skip_if_unavailable=True",
+            pkg_name,
+        ],
+    )
+    .with_env("DNF5_FORCE_INTERACTIVE", "0")
+    .with_secret(password)
+}
+
+/// Returns the `CommandSpec` for removing a DNF5 package via `sudo -S`.
+pub fn remove_spec(password: impl Into<String>, pkg_name: &str) -> CommandSpec {
+    CommandSpec::new(
+        "sudo",
+        ["-S", "-p", "", "dnf5", "remove", "-y", pkg_name],
+    )
+    .with_env("DNF5_FORCE_INTERACTIVE", "0")
+    .with_secret(password)
+}
+
+/// Returns the `CommandSpec` for removing unused DNF5 packages via `sudo -S`.
+pub fn autoremove_spec(password: impl Into<String>) -> CommandSpec {
+    CommandSpec::new(
+        "sudo",
+        ["-S", "-p", "", "dnf5", "autoremove", "-y"],
+    )
+    .with_env("DNF5_FORCE_INTERACTIVE", "0")
+    .with_secret(password)
+}
+
+/// Parses `dnf5 repoquery --installed --qf "%{name}\t%{arch}\t%{evr}\t%{from_repo}\n"`.
+pub fn parse_installed_packages(output: &str) -> Vec<DnfPackage> {
+    let mut packages = Vec::new();
+    for raw_line in output.lines() {
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = raw_line.split('\t').map(str::trim).collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let name = cols[0];
+        let arch = cols[1];
+        if name.is_empty() || name.eq_ignore_ascii_case("name") {
+            continue;
+        }
+        packages.push(DnfPackage {
+            name: name.to_string(),
+            arch: arch.to_string(),
+            version: cols.get(2).copied().unwrap_or("").to_string(),
+            repo: cols.get(3).copied().unwrap_or("").to_string(),
+        });
+    }
+    packages
+}
+
+/// Parses `dnf5 search --quiet <query>` output into search results.
+///
+/// DNF5 prints lines of the form `package.arch : Summary`, optionally grouped
+/// under `=== Name Exactly Matched: foo ===` headers which are ignored.
+pub fn parse_search_output(output: &str) -> Vec<DnfSearchResult> {
+    let mut results = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('=')
+            || line.to_ascii_lowercase().starts_with("updating and loading")
+            || line.to_ascii_lowercase().starts_with("repositories loaded")
+        {
+            continue;
+        }
+        let Some((left, summary)) = line.split_once(" : ") else {
+            continue;
+        };
+        let left = left.trim();
+        if left.is_empty() || left.contains(char::is_whitespace) {
+            continue;
+        }
+        let (name, arch) = match left.rsplit_once('.') {
+            Some((name, arch))
+                if !name.is_empty()
+                    && !arch.is_empty()
+                    && arch.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                (name, arch)
+            }
+            _ => (left, ""),
+        };
+        results.push(DnfSearchResult {
+            name: name.to_string(),
+            arch: arch.to_string(),
+            summary: summary.trim().to_string(),
+        });
+    }
+    results
+}
+
+/// Structured events emitted by DNF package management streams.
+#[derive(Debug, Clone)]
+pub enum DnfEvent {
+    Log {
+        stream: LogStream,
+        text: String,
+    },
+    LogBatch(Vec<LogEntry>),
+    InstalledLoaded(Result<Vec<DnfPackage>, String>),
+    SearchDone(Result<Vec<DnfSearchResult>, String>),
+    OperationFinished(Result<(), String>),
+}
+
+fn event_log(stream: LogStream, text: String) -> DnfEvent {
+    DnfEvent::Log { stream, text }
+}
+
+fn event_log_batch(entries: Vec<LogEntry>) -> DnfEvent {
+    DnfEvent::LogBatch(entries)
+}
+
+async fn emit_installed(logs_enabled: bool, output: &mut Sender<DnfEvent>) {
+    let result = runner::run_streaming_command(
+        list_installed_spec(),
+        &[0],
+        logs_enabled,
+        output,
+        event_log,
+        event_log_batch,
+    )
+    .await
+    .map(|(stdout, _)| parse_installed_packages(&stdout));
+    let _ = output.send(DnfEvent::InstalledLoaded(result)).await;
+}
+
+/// Lists installed DNF5 packages and emits [`DnfEvent::InstalledLoaded`].
+pub fn stream_installed(logs_enabled: bool) -> impl Stream<Item = DnfEvent> {
+    stream::channel(64, async move |mut output| {
+        emit_installed(logs_enabled, &mut output).await;
+    })
+}
+
+/// Searches DNF5 repositories and emits [`DnfEvent::SearchDone`].
+pub fn stream_search(query: String, logs_enabled: bool) -> impl Stream<Item = DnfEvent> {
+    stream::channel(64, async move |mut output| {
+        let result = runner::run_streaming_command(
+            search_spec(&query),
+            &[0, 1],
+            logs_enabled,
+            &mut output,
+            event_log,
+            event_log_batch,
+        )
+        .await
+        .map(|(stdout, _)| parse_search_output(&stdout));
+        let _ = output.send(DnfEvent::SearchDone(result)).await;
+    })
+}
+
+fn mutation_stream(
+    spec: CommandSpec,
+    logs_enabled: bool,
+) -> impl Stream<Item = DnfEvent> {
+    stream::channel(64, async move |mut output| {
+        let result = runner::run_streaming_command(
+            spec,
+            &[0],
+            logs_enabled,
+            &mut output,
+            event_log,
+            event_log_batch,
+        )
+        .await
+        .map(|_| ());
+        let _ = output.send(DnfEvent::OperationFinished(result)).await;
+        emit_installed(logs_enabled, &mut output).await;
+    })
+}
+
+/// Installs a DNF5 package, then refreshes installed packages.
+pub fn stream_install(
+    pkg_name: String,
+    password: String,
+    logs_enabled: bool,
+) -> impl Stream<Item = DnfEvent> {
+    mutation_stream(install_spec(password, &pkg_name), logs_enabled)
+}
+
+/// Removes a DNF5 package, then refreshes installed packages.
+pub fn stream_remove(
+    pkg_name: String,
+    password: String,
+    logs_enabled: bool,
+) -> impl Stream<Item = DnfEvent> {
+    mutation_stream(remove_spec(password, &pkg_name), logs_enabled)
+}
+
+/// Autoremoves unused DNF5 packages, then refreshes installed packages.
+pub fn stream_autoremove(password: String, logs_enabled: bool) -> impl Stream<Item = DnfEvent> {
+    mutation_stream(autoremove_spec(password), logs_enabled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +425,50 @@ mod tests {
 
         assert_eq!(parsed[1].name, "kernel");
         assert_eq!(parsed[2].name, "vim-enhanced");
+    }
+
+    #[test]
+    fn parses_dnf5_repoquery_installed_output() {
+        let sample = "vim-enhanced\tx86_64\t2:9.1.794-1.fc41\tfedora\n\
+                      kernel-core\tx86_64\t6.11.5-300.fc41\tupdates\n";
+        let parsed = parse_installed_packages(sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            DnfPackage {
+                name: "vim-enhanced".to_string(),
+                arch: "x86_64".to_string(),
+                version: "2:9.1.794-1.fc41".to_string(),
+                repo: "fedora".to_string(),
+            }
+        );
+        assert_eq!(parsed[1].name, "kernel-core");
+        assert_eq!(parsed[1].repo, "updates");
+    }
+
+    #[test]
+    fn parses_dnf5_search_output() {
+        let sample = "Updating and loading repositories:\n\
+                      Repositories loaded.\n\
+                      ==== Name Exactly Matched: vim ====\n\
+                      vim.x86_64 : The VIM editor\n\
+                      vim-enhanced.x86_64 : A version of the VIM editor with enhancements\n";
+        let parsed = parse_search_output(sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            DnfSearchResult {
+                name: "vim".to_string(),
+                arch: "x86_64".to_string(),
+                summary: "The VIM editor".to_string(),
+            }
+        );
+        assert_eq!(parsed[1].name, "vim-enhanced");
+        assert_eq!(parsed[1].arch, "x86_64");
+        assert_eq!(
+            parsed[1].summary,
+            "A version of the VIM editor with enhancements"
+        );
     }
 
     #[test]

@@ -1,14 +1,17 @@
 use iced::Color;
 use serde::{Deserialize, Serialize};
 
-/// Default fallback accent color (Triphylite mineral purple/indigo).
-pub const DEFAULT_ACCENT_HEX: &str = "#7C6AF7";
+/// Default fallback accent color (Amber Mineral).
+pub const DEFAULT_ACCENT_HEX: &str = "#E09A3E";
 /// Default fallback button fill color.
-pub const DEFAULT_BUTTON_HEX: &str = "#2A2A35";
+pub const DEFAULT_BUTTON_HEX: &str = "#2F2922";
 /// Default fallback base surface background color.
-pub const DEFAULT_SURFACE_HEX: &str = "#141417";
+pub const DEFAULT_SURFACE_HEX: &str = "#161411";
 /// Default fallback elevated surface color (sidebar, cards).
-pub const DEFAULT_ELEVATED_HEX: &str = "#1B1B1F";
+pub const DEFAULT_ELEVATED_HEX: &str = "#1E1B17";
+
+/// Name of the default built-in theme preset for new installs and resets.
+pub const DEFAULT_PRESET_NAME: &str = "Amber Mineral";
 
 /// Name used when the user customizes colors away from any built-in preset.
 pub const CUSTOM_PRESET_NAME: &str = "Custom";
@@ -31,7 +34,11 @@ pub struct ThemeConfig {
 
 impl Default for ThemeConfig {
     fn default() -> Self {
-        PRESETS[0].to_theme_config()
+        PRESETS
+            .iter()
+            .find(|preset| preset.name == DEFAULT_PRESET_NAME)
+            .unwrap_or(&PRESETS[0])
+            .to_theme_config()
     }
 }
 
@@ -58,12 +65,12 @@ impl ThemeConfig {
 
     /// Returns the `[r, g, b]` byte triple for `accent_hex` (safe fallback).
     pub fn accent_rgb(&self) -> [u8; 3] {
-        parse_hex_rgb(&self.accent_hex).unwrap_or([0x7C, 0x6A, 0xF7])
+        parse_hex_rgb(&self.accent_hex).unwrap_or([0xE0, 0x9A, 0x3E])
     }
 
     /// Returns the `[r, g, b]` byte triple for `button_hex` (safe fallback).
     pub fn button_rgb(&self) -> [u8; 3] {
-        parse_hex_rgb(&self.button_hex).unwrap_or([0x2A, 0x2A, 0x35])
+        parse_hex_rgb(&self.button_hex).unwrap_or([0x2F, 0x29, 0x22])
     }
 
     /// Updates the accent color from RGB bytes and marks the preset as matching or custom.
@@ -204,7 +211,7 @@ pub fn parse_hex_color(input: &str, fallback: Color) -> Color {
 fn fallback_color(hex: &'static str) -> Color {
     match parse_hex_rgb(hex) {
         Some([r, g, b]) => Color::from_rgb8(r, g, b),
-        None => Color::from_rgb(0.49, 0.42, 0.97),
+        None => Color::from_rgb(0.88, 0.60, 0.24),
     }
 }
 
@@ -231,9 +238,19 @@ mod tests {
     }
 
     #[test]
+    fn default_theme_is_amber_mineral() {
+        let cfg = ThemeConfig::default();
+        assert_eq!(cfg.preset_name, "Amber Mineral");
+        assert_eq!(cfg.accent_hex, "#E09A3E");
+        assert_eq!(cfg.button_hex, "#2F2922");
+        assert_eq!(cfg.surface_hex, "#161411");
+        assert_eq!(cfg.elevated_hex, "#1E1B17");
+    }
+
+    #[test]
     fn preset_name_syncs_on_edit() {
         let mut cfg = ThemeConfig::default();
-        assert_eq!(cfg.preset_name, "Triphylite Obsidian");
+        assert_eq!(cfg.preset_name, "Amber Mineral");
         cfg.set_accent_rgb(0x3C, 0x8E, 0xE6);
         assert_eq!(cfg.preset_name, CUSTOM_PRESET_NAME);
 

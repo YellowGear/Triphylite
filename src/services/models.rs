@@ -46,6 +46,41 @@ pub struct FlatpakSearchResult {
     pub remotes: String,
 }
 
+/// An installed DNF5 package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnfPackage {
+    pub name: String,
+    pub arch: String,
+    pub version: String,
+    pub repo: String,
+}
+
+/// A package matching a `dnf5 search` query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnfSearchResult {
+    pub name: String,
+    pub arch: String,
+    pub summary: String,
+}
+
+/// A configured DNF5 repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnfRepo {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// A configured Flatpak remote (e.g. Flathub).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatpakRemote {
+    pub name: String,
+    pub title: String,
+    pub url: String,
+    pub options: String,
+    pub enabled: bool,
+}
+
 /// Reboot recommendation status reported by `dnf5 needs-restarting --json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RebootStatus {
