@@ -1777,6 +1777,7 @@ impl App {
                 self.flathub_state.search_mode = true;
                 self.flathub_state.searching = true;
                 self.flathub_state.search_results.clear();
+                self.flathub_state.visible_count = flathub_view::PAGE_SIZE;
                 self.flathub_state.error_message = None;
                 Task::run(
                     flathub::stream_search(query),
@@ -1792,12 +1793,20 @@ impl App {
                 self.flathub_state.collection = collection;
                 self.flathub_state.search_mode = false;
                 self.flathub_state.searching = false;
+                self.flathub_state.visible_count = flathub_view::PAGE_SIZE;
                 self.flathub_state.error_message = None;
                 self.flathub_state.loading = true;
                 Task::run(
                     flathub::stream_collection(collection),
                     Message::FlathubEvent,
                 )
+            }
+            flathub_view::Message::LoadMore => {
+                self.flathub_state.visible_count = self
+                    .flathub_state
+                    .visible_count
+                    .saturating_add(flathub_view::PAGE_SIZE);
+                self.queue_flathub_icons()
             }
             flathub_view::Message::Install { app_id } => {
                 if self.flathub_state.operation_running || self.tools.flatpak.is_none() {
@@ -1865,6 +1874,7 @@ impl App {
                 match result {
                     Ok(apps) => {
                         self.flathub_state.apps = apps;
+                        self.flathub_state.visible_count = flathub_view::PAGE_SIZE;
                         self.flathub_state.error_message = None;
                         return self.queue_flathub_icons();
                     }
@@ -1879,6 +1889,7 @@ impl App {
                 match result {
                     Ok(apps) => {
                         self.flathub_state.search_results = apps;
+                        self.flathub_state.visible_count = flathub_view::PAGE_SIZE;
                         self.flathub_state.error_message = None;
                         return self.queue_flathub_icons();
                     }
@@ -1892,26 +1903,39 @@ impl App {
             FlathubEvent::IconLoaded { app_id, handle } => {
                 self.flathub_state.pending_icons.remove(&app_id);
                 self.flathub_state.icons.insert(app_id, handle);
-                Task::none()
+                self.queue_flathub_icons()
             }
             FlathubEvent::IconFailed { app_id } => {
                 self.flathub_state.pending_icons.remove(&app_id);
-                Task::none()
+                self.queue_flathub_icons()
             }
         }
     }
 
     fn queue_flathub_icons(&mut self) -> Task<Message> {
-        let candidates: Vec<(String, String)> = self
-            .flathub_state
-            .apps
+        // Keep the number of concurrent icon downloads modest so a full
+        // Flathub catalog does not overwhelm the network or UI event loop.
+        const MAX_CONCURRENT_ICONS: usize = 24;
+
+        let slots = MAX_CONCURRENT_ICONS.saturating_sub(self.flathub_state.pending_icons.len());
+        if slots == 0 {
+            return Task::none();
+        }
+
+        let list = if self.flathub_state.search_mode {
+            &self.flathub_state.search_results
+        } else {
+            &self.flathub_state.apps
+        };
+        let visible_len = list.len().min(self.flathub_state.visible_count);
+        let candidates: Vec<(String, String)> = list[..visible_len]
             .iter()
-            .chain(self.flathub_state.search_results.iter())
             .filter(|app| {
                 !app.icon.trim().is_empty()
                     && !self.flathub_state.icons.contains_key(&app.app_id)
                     && !self.flathub_state.pending_icons.contains(&app.app_id)
             })
+            .take(slots)
             .map(|app| (app.app_id.clone(), app.icon.clone()))
             .collect();
 

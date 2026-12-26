@@ -143,14 +143,20 @@ impl FlathubCollection {
         }
     }
 
-    pub const fn endpoint(self) -> &'static str {
+    pub const fn slug(self) -> &'static str {
         match self {
-            Self::Popular => "https://flathub.org/api/v2/collection/popular?page=1&per_page=24",
-            Self::Trending => "https://flathub.org/api/v2/collection/trending?page=1&per_page=24",
-            Self::RecentlyUpdated => {
-                "https://flathub.org/api/v2/collection/recently-updated?page=1&per_page=24"
-            }
+            Self::Popular => "popular",
+            Self::Trending => "trending",
+            Self::RecentlyUpdated => "recently-updated",
         }
+    }
+
+    /// Builds the Flathub API v2 collection endpoint for a single page.
+    pub fn endpoint(self, page: u32, per_page: u32) -> String {
+        format!(
+            "https://flathub.org/api/v2/collection/{}?page={page}&per_page={per_page}",
+            self.slug()
+        )
     }
 }
 

@@ -11,8 +11,11 @@ use crate::services::models::{FlathubApp, FlathubCollection, InstalledFlatpak};
 use crate::theme::engine::{self, ResolvedColors};
 use crate::theme::ThemeConfig;
 
+/// Number of apps revealed per "Load more" step in the Flathub grid.
+pub const PAGE_SIZE: usize = 60;
+
 /// State for the Flathub App Store tab.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FlathubState {
     pub collection: FlathubCollection,
     pub apps: Vec<FlathubApp>,
@@ -26,6 +29,27 @@ pub struct FlathubState {
     pub pending_icons: HashSet<String>,
     pub operation_running: bool,
     pub error_message: Option<String>,
+    pub visible_count: usize,
+}
+
+impl Default for FlathubState {
+    fn default() -> Self {
+        Self {
+            collection: FlathubCollection::default(),
+            apps: Vec::new(),
+            loading: false,
+            loaded: false,
+            search_query: String::new(),
+            search_mode: false,
+            search_results: Vec::new(),
+            searching: false,
+            icons: HashMap::new(),
+            pending_icons: HashSet::new(),
+            operation_running: false,
+            error_message: None,
+            visible_count: PAGE_SIZE,
+        }
+    }
 }
 
 /// UI actions emitted by the Flathub App Store tab.
@@ -34,6 +58,7 @@ pub enum Message {
     SearchQueryChanged(String),
     SubmitSearch,
     SelectCollection(FlathubCollection),
+    LoadMore,
     Install { app_id: String },
     Reinstall { app_id: String },
     Uninstall { app_id: String },
@@ -152,7 +177,7 @@ pub fn view<'a, M: Clone + 'a>(
         );
     }
 
-    let (apps, empty_message): (&[FlathubApp], Option<&str>) = if state.search_mode {
+    let (all_apps, empty_message): (&[FlathubApp], Option<&str>) = if state.search_mode {
         if state.searching && state.search_results.is_empty() {
             (&[], Some("Searching Flathub…"))
         } else if state.search_results.is_empty() {
@@ -168,14 +193,30 @@ pub fn view<'a, M: Clone + 'a>(
         (&state.apps, None)
     };
 
+    let visible_len = all_apps.len().min(state.visible_count);
+    let apps = &all_apps[..visible_len];
+    let remaining = all_apps.len().saturating_sub(visible_len);
+
     let body: Element<'a, M> = if let Some(msg) = empty_message {
         container(text(msg).size(12).color(colors.text_muted))
             .width(Length::Fill)
             .padding(20)
             .into()
     } else {
+        let mut inner = column![app_grid(apps, state, installed_apps, theme_cfg, map_msg)]
+            .spacing(14)
+            .width(Length::Fill);
+        if remaining > 0 {
+            inner = inner.push(load_more_footer(
+                visible_len,
+                all_apps.len(),
+                remaining,
+                theme_cfg,
+                map_msg(Message::LoadMore),
+            ));
+        }
         scrollable(
-            container(app_grid(apps, state, installed_apps, theme_cfg, map_msg))
+            container(inner)
                 .width(Length::Fill)
                 .padding([2, 2]),
         )
@@ -226,6 +267,34 @@ fn view_missing_flatpak<'a, M: Clone + 'a>(theme_cfg: &'a ThemeConfig) -> Elemen
         .height(Length::Fill)
         .style(engine::surface_style(theme_cfg))
         .into()
+}
+
+fn load_more_footer<'a, M: Clone + 'a>(
+    shown: usize,
+    total: usize,
+    remaining: usize,
+    theme_cfg: &'a ThemeConfig,
+    on_press: M,
+) -> Element<'a, M> {
+    let colors = ResolvedColors::from_config(theme_cfg);
+    let label = format!("Load more ({remaining} remaining)");
+    container(
+        column![
+            text(format!("Showing {shown} of {total} apps"))
+                .size(11)
+                .color(colors.text_muted),
+            button(text(label).size(12).color(colors.accent_text))
+                .padding([7, 16])
+                .on_press(on_press)
+                .style(engine::primary_button_style(theme_cfg)),
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .center_x(Length::Fill)
+    .padding([8, 0])
+    .into()
 }
 
 fn app_grid<'a, M: Clone + 'a>(

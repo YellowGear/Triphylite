@@ -35,7 +35,8 @@ pub enum ActivityStage {
 
 /// Staged progress state machine used by the activity bar.
 ///
-/// While the task is running, progress follows:
+/// While the task is running, progress follows a deliberately unhurried ramp
+/// so long operations do not spend most of their time parked at 89%:
 /// `0 -> 40` fast, `40 -> 50` slow, checkpoint at 50%, `50 -> 60` medium,
 /// checkpoint at 60%, `60 -> 89` smooth, then holds at 89%.
 /// When the task completes at any point, it ramps to 99%, holds for 2s,
@@ -136,27 +137,27 @@ impl ActivityProgress {
     fn advance_running(&mut self) {
         match self.stage {
             ActivityStage::RampFast => {
-                self.value = (self.value + 4.0).min(40.0);
+                self.value = (self.value + 1.0).min(40.0);
                 if self.value >= 40.0 {
                     self.stage = ActivityStage::Slow;
                 }
             }
             ActivityStage::Slow => {
-                self.value = (self.value + 0.4).min(50.0);
+                self.value = (self.value + 0.2).min(50.0);
                 if self.value >= 50.0 {
                     // Checkpoint at 50%: task is still running, continue medium.
                     self.stage = ActivityStage::Medium;
                 }
             }
             ActivityStage::Medium => {
-                self.value = (self.value + 1.2).min(60.0);
+                self.value = (self.value + 0.5).min(60.0);
                 if self.value >= 60.0 {
                     // Checkpoint at 60%: task is still running, continue smooth.
                     self.stage = ActivityStage::Smooth;
                 }
             }
             ActivityStage::Smooth => {
-                self.value = (self.value + 0.6).min(89.0);
+                self.value = (self.value + 0.25).min(89.0);
                 if self.value >= 89.0 {
                     self.stage = ActivityStage::HoldAt89;
                 }
@@ -233,35 +234,35 @@ mod tests {
     fn staged_progress_follows_ramp_checkpoints_and_hold() {
         let mut progress = ActivityProgress::new();
 
-        // 0 -> 40 fast: +4 per tick.
+        // 0 -> 40 fast: +1.0 per tick (40 ticks = 2.4s).
         progress.tick(true);
-        assert_eq!(progress.value(), 4.0);
-        for _ in 1..10 {
+        assert!((progress.value() - 1.0).abs() < 0.01);
+        for _ in 1..40 {
             progress.tick(true);
         }
-        assert_eq!(progress.value(), 40.0);
+        assert!((progress.value() - 40.0).abs() < 0.01);
         assert_eq!(progress.stage(), ActivityStage::Slow);
 
-        // 40 -> 50 slow: +0.4 per tick; reaches 50 after 25 ticks.
-        for _ in 0..25 {
+        // 40 -> 50 slow: +0.2 per tick; reaches 50 after 50 ticks.
+        for _ in 0..50 {
             assert_eq!(progress.stage(), ActivityStage::Slow);
             progress.tick(true);
         }
         assert!((progress.value() - 50.0).abs() < 0.01);
         assert_eq!(progress.stage(), ActivityStage::Medium);
 
-        // 50 -> 60 medium: +1.2 per tick.
+        // 50 -> 60 medium: +0.5 per tick.
         let before = progress.value();
         progress.tick(true);
-        assert!((progress.value() - (before + 1.2)).abs() < 0.01);
-        tick_until_stage(&mut progress, ActivityStage::Smooth, 20);
+        assert!((progress.value() - (before + 0.5)).abs() < 0.01);
+        tick_until_stage(&mut progress, ActivityStage::Smooth, 30);
         assert!((progress.value() - 60.0).abs() < 0.01);
 
-        // 60 -> 89 smooth: +0.6 per tick, then holds at 89.
+        // 60 -> 89 smooth: +0.25 per tick, then holds at 89.
         let before = progress.value();
         progress.tick(true);
-        assert!((progress.value() - (before + 0.6)).abs() < 0.01);
-        tick_until_stage(&mut progress, ActivityStage::HoldAt89, 100);
+        assert!((progress.value() - (before + 0.25)).abs() < 0.01);
+        tick_until_stage(&mut progress, ActivityStage::HoldAt89, 200);
         assert!((progress.value() - 89.0).abs() < 0.01);
         for _ in 0..20 {
             progress.tick(true);
@@ -273,7 +274,7 @@ mod tests {
     #[test]
     fn finishing_ramps_to_99_waits_two_seconds_then_completes_and_resets() {
         let mut progress = ActivityProgress::new();
-        tick_until_stage(&mut progress, ActivityStage::Medium, 50);
+        tick_until_stage(&mut progress, ActivityStage::Medium, 120);
         // Task finishes at the 50% checkpoint.
         progress.tick(false);
         assert_eq!(progress.stage(), ActivityStage::Finishing);
@@ -312,7 +313,7 @@ mod tests {
     #[test]
     fn completion_at_sixty_checkpoint_finishes_and_idle_restarts() {
         let mut progress = ActivityProgress::new();
-        tick_until_stage(&mut progress, ActivityStage::Smooth, 150);
+        tick_until_stage(&mut progress, ActivityStage::Smooth, 200);
         assert!((progress.value() - 60.0).abs() < 0.01);
 
         progress.tick(false);
@@ -326,6 +327,6 @@ mod tests {
         // A new task restarts the ramp from zero.
         progress.tick(true);
         assert_eq!(progress.stage(), ActivityStage::RampFast);
-        assert_eq!(progress.value(), 4.0);
+        assert!((progress.value() - 1.0).abs() < 0.01);
     }
 }

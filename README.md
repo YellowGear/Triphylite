@@ -1,15 +1,15 @@
 # Triphylite
 
-**A native, local-first Fedora package manager, Flathub store, and multi-engine download manager — built in Rust with Iced.**
+**A native, local-first Linux package manager, Flathub store, and multi-engine download manager — built in Rust with Iced.**
+
+## Currently Only Available in Fedora Linux and other RPM based distros.
 
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Iced](https://img.shields.io/badge/UI-Iced%200.14-5C6BC0)](https://iced.rs/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![CI](https://github.com/YOUR_USERNAME/triphylite/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR_USERNAME/triphylite/actions/workflows/ci.yml)
 
-![Triphylite](docs/screenshot.png)
-
-> **Screenshot placeholder:** drop a screenshot of the app at `docs/screenshot.png` (recommended 1600×1000 or similar 16:10 capture of the main window) to display it here.
+![Triphylite](docs/preview.png)
 
 ---
 
@@ -19,9 +19,13 @@
 - **Parallel Updates** — run DNF5, Flatpak, and firmware updates concurrently, with a dedicated kernel restart banner when a new Linux kernel is installed.
 - **DNF5, Flatpak & Copr Management** — inspect packages, search and install/remove/reinstall, manage repositories, and enable or remove Copr projects.
 - **Multi-Engine Download Manager** — download files and media with automatic engine selection across `aria2c`, `yt-dlp`, and BitTorrent, with live progress, speed, ETA, and cancellation.
-- **Amber Mineral UI** — a crisp native Iced interface with an Obsidian dark base and warm amber accents, plus selectable theme presets.
+- **Customizable UI** — literally what it says what are you expecting
 
 ## Installation
+
+### Ubuntu/Debian (˙.deb˙ from Releases)
+
+Arch Linux support isn't out yet expect it to come soon.
 
 ### Fedora (`.rpm` from Releases)
 
@@ -33,7 +37,11 @@ sudo dnf install ./triphylite-*.rpm
 
 The RPM recommends optional runtime tools, so it installs cleanly even if some of them are not yet present.
 
-### From Source
+### AUR Packages
+
+Arch Linux support isn't out yet expect it to come soon.
+
+### From Source (Universal)
 
 Requires a recent Rust toolchain (Rust 2024 edition) and the usual Iced build dependencies on Fedora:
 
@@ -69,6 +77,10 @@ sudo dnf install aria2 yt-dlp flatpak
 ```
 
 `dnf5` and `sudo` are standard on Fedora. Firmware updates use `fwupd` when available.
+
+## Notice
+
+This app was developed via help of AI.
 
 ## Security Note
 

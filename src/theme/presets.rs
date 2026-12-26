@@ -1,7 +1,7 @@
 use iced::Color;
 use serde::{Deserialize, Serialize};
 
-/// Default fallback accent color (Amber Mineral).
+/// Default fallback accent color (Amber Wood).
 pub const DEFAULT_ACCENT_HEX: &str = "#E09A3E";
 /// Default fallback button fill color.
 pub const DEFAULT_BUTTON_HEX: &str = "#2F2922";
@@ -11,7 +11,7 @@ pub const DEFAULT_SURFACE_HEX: &str = "#161411";
 pub const DEFAULT_ELEVATED_HEX: &str = "#1E1B17";
 
 /// Name of the default built-in theme preset for new installs and resets.
-pub const DEFAULT_PRESET_NAME: &str = "Amber Mineral";
+pub const DEFAULT_PRESET_NAME: &str = "Amber Wood";
 
 /// Name used when the user customizes colors away from any built-in preset.
 pub const CUSTOM_PRESET_NAME: &str = "Custom";
@@ -132,39 +132,39 @@ impl ThemePreset {
 /// Built-in curated dark presets.
 pub const PRESETS: &[ThemePreset] = &[
     ThemePreset {
-        name: "Triphylite Obsidian",
-        accent_hex: "#7C6AF7",
-        button_hex: "#2A2A35",
-        surface_hex: "#141417",
-        elevated_hex: "#1B1B1F",
-    },
-    ThemePreset {
-        name: "Fedora Blue",
-        accent_hex: "#3C8EE6",
-        button_hex: "#232A36",
-        surface_hex: "#12151A",
-        elevated_hex: "#191D24",
-    },
-    ThemePreset {
-        name: "Emerald Slate",
-        accent_hex: "#2FBF84",
-        button_hex: "#222E2A",
-        surface_hex: "#111614",
-        elevated_hex: "#171E1C",
-    },
-    ThemePreset {
-        name: "Amber Mineral",
+        name: "Amber Wood",
         accent_hex: "#E09A3E",
         button_hex: "#2F2922",
         surface_hex: "#161411",
         elevated_hex: "#1E1B17",
     },
     ThemePreset {
-        name: "Nordic Charcoal",
-        accent_hex: "#6FA8DC",
-        button_hex: "#2B313B",
-        surface_hex: "#1A1D23",
-        elevated_hex: "#21252D",
+        name: "Onyx White",
+        accent_hex: "#E4E4E7",   
+        button_hex: "#2A2A2E",   
+        surface_hex: "#121214",  
+        elevated_hex: "#1B1B1E", 
+    },
+    ThemePreset {
+        name: "Lapis Blue",
+        accent_hex: "#3C8EE6",
+        button_hex: "#232A36",
+        surface_hex: "#12151A",
+        elevated_hex: "#191D24",
+    },
+    ThemePreset {
+        name: "Ametrine Quartz",
+        accent_hex: "#7C6AF7",
+        button_hex: "#2A2A35",
+        surface_hex: "#141417",
+        elevated_hex: "#1B1B1F",
+    },
+    ThemePreset {
+        name: "Dark Emerald",
+        accent_hex: "#2FBF84",
+        button_hex: "#222E2A",
+        surface_hex: "#111614",
+        elevated_hex: "#171E1C",
     },
 ];
 
@@ -238,9 +238,9 @@ mod tests {
     }
 
     #[test]
-    fn default_theme_is_amber_mineral() {
+    fn default_theme_is_amber_wood() {
         let cfg = ThemeConfig::default();
-        assert_eq!(cfg.preset_name, "Amber Mineral");
+        assert_eq!(cfg.preset_name, "Amber Wood");
         assert_eq!(cfg.accent_hex, "#E09A3E");
         assert_eq!(cfg.button_hex, "#2F2922");
         assert_eq!(cfg.surface_hex, "#161411");
@@ -250,12 +250,12 @@ mod tests {
     #[test]
     fn preset_name_syncs_on_edit() {
         let mut cfg = ThemeConfig::default();
-        assert_eq!(cfg.preset_name, "Amber Mineral");
+        assert_eq!(cfg.preset_name, "Amber Wood");
         cfg.set_accent_rgb(0x3C, 0x8E, 0xE6);
         assert_eq!(cfg.preset_name, CUSTOM_PRESET_NAME);
 
-        let fedora = PRESETS[1].to_theme_config();
-        assert_eq!(fedora.preset_name, "Fedora Blue");
+        let onyx = PRESETS[1].to_theme_config();
+        assert_eq!(onyx.preset_name, "Onyx White");
     }
 
     #[test]

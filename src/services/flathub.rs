@@ -1,6 +1,9 @@
+use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use iced::futures::stream::{self as futures_stream, StreamExt};
 use iced::futures::{SinkExt, Stream};
 use iced::stream;
 use iced::widget::image;
@@ -10,6 +13,10 @@ use crate::services::models::{FlathubApp, FlathubCollection};
 
 const SEARCH_ENDPOINT: &str = "https://flathub.org/api/v2/search";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+/// Number of apps requested per Flathub API page.
+const PAGE_SIZE: u32 = 250;
+/// Maximum number of page requests in flight at once while paginating.
+const MAX_CONCURRENT_PAGE_REQUESTS: usize = 8;
 
 /// Structured events emitted by Flathub API and icon streams.
 #[derive(Debug, Clone)]
@@ -32,6 +39,8 @@ pub enum FlathubEvent {
 struct FlathubResponse {
     #[serde(default)]
     hits: Vec<FlathubHit>,
+    #[serde(default, rename = "totalPages")]
+    total_pages: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,12 +55,11 @@ struct FlathubHit {
     icon: Option<String>,
 }
 
-/// Parses a Flathub API v2 collection or search response into [`FlathubApp`] items.
-pub fn parse_flathub_apps(json: &str) -> Result<Vec<FlathubApp>, String> {
+fn parse_flathub_page(json: &str) -> Result<(Vec<FlathubApp>, u32), String> {
     let response: FlathubResponse = serde_json::from_str(json)
         .map_err(|err| format!("Invalid Flathub API response: {err}"))?;
 
-    Ok(response
+    let apps = response
         .hits
         .into_iter()
         .filter(|hit| !hit.app_id.trim().is_empty())
@@ -65,7 +73,9 @@ pub fn parse_flathub_apps(json: &str) -> Result<Vec<FlathubApp>, String> {
             summary: hit.summary.trim().to_string(),
             icon: hit.icon.unwrap_or_default(),
         })
-        .collect())
+        .collect();
+
+    Ok((apps, response.total_pages))
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
@@ -76,10 +86,13 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|err| format!("Failed to build HTTP client: {err}"))
 }
 
-async fn fetch_collection(collection: FlathubCollection) -> Result<Vec<FlathubApp>, String> {
-    let client = http_client()?;
+async fn fetch_collection_page(
+    client: &reqwest::Client,
+    collection: FlathubCollection,
+    page: u32,
+) -> Result<(Vec<FlathubApp>, u32), String> {
     let response = client
-        .get(collection.endpoint())
+        .get(collection.endpoint(page, PAGE_SIZE))
         .send()
         .await
         .map_err(|err| format!("Failed to reach Flathub: {err}"))?;
@@ -90,14 +103,21 @@ async fn fetch_collection(collection: FlathubCollection) -> Result<Vec<FlathubAp
         .text()
         .await
         .map_err(|err| format!("Failed to read Flathub response: {err}"))?;
-    parse_flathub_apps(&body)
+    parse_flathub_page(&body)
 }
 
-async fn fetch_search(query: String) -> Result<Vec<FlathubApp>, String> {
-    let client = http_client()?;
+async fn fetch_search_page(
+    client: &reqwest::Client,
+    query: &str,
+    page: u32,
+) -> Result<(Vec<FlathubApp>, u32), String> {
     let response = client
         .post(SEARCH_ENDPOINT)
-        .json(&serde_json::json!({ "query": query }))
+        .json(&serde_json::json!({
+            "query": query,
+            "page": page,
+            "hits_per_page": PAGE_SIZE,
+        }))
         .send()
         .await
         .map_err(|err| format!("Failed to reach Flathub search: {err}"))?;
@@ -108,10 +128,81 @@ async fn fetch_search(query: String) -> Result<Vec<FlathubApp>, String> {
         .text()
         .await
         .map_err(|err| format!("Failed to read Flathub search response: {err}"))?;
-    parse_flathub_apps(&body)
+    parse_flathub_page(&body)
 }
 
-/// Fetches one curated Flathub collection and emits [`FlathubEvent::AppsLoaded`].
+/// Fetches every remaining page (`2..=total_pages`) with bounded concurrency,
+/// preserving page order.
+async fn fetch_remaining_pages<F, Fut>(
+    total_pages: u32,
+    fetch_page: F,
+) -> Vec<Result<Vec<FlathubApp>, String>>
+where
+    F: Fn(u32) -> Fut,
+    Fut: Future<Output = Result<(Vec<FlathubApp>, u32), String>>,
+{
+    if total_pages <= 1 {
+        return Vec::new();
+    }
+
+    let mut results: Vec<(u32, Result<Vec<FlathubApp>, String>)> =
+        futures_stream::iter(2..=total_pages)
+            .map(|page| {
+                let future = fetch_page(page);
+                async move { (page, future.await.map(|(apps, _)| apps)) }
+            })
+            .buffer_unordered(MAX_CONCURRENT_PAGE_REQUESTS)
+            .collect()
+            .await;
+
+    results.sort_by_key(|(page, _)| *page);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+fn merge_unique(pages: impl IntoIterator<Item = Vec<FlathubApp>>) -> Vec<FlathubApp> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for apps in pages {
+        for app in apps {
+            if seen.insert(app.app_id.clone()) {
+                merged.push(app);
+            }
+        }
+    }
+    merged
+}
+
+async fn fetch_collection(collection: FlathubCollection) -> Result<Vec<FlathubApp>, String> {
+    let client = http_client()?;
+    let (first_page, total_pages) = fetch_collection_page(&client, collection, 1).await?;
+
+    let remaining = fetch_remaining_pages(total_pages, |page| {
+        fetch_collection_page(&client, collection, page)
+    })
+    .await;
+
+    let mut pages = vec![first_page];
+    for result in remaining {
+        pages.push(result?);
+    }
+    Ok(merge_unique(pages))
+}
+
+async fn fetch_search(query: String) -> Result<Vec<FlathubApp>, String> {
+    let client = http_client()?;
+    let (first_page, total_pages) = fetch_search_page(&client, &query, 1).await?;
+
+    let remaining =
+        fetch_remaining_pages(total_pages, |page| fetch_search_page(&client, &query, page)).await;
+
+    let mut pages = vec![first_page];
+    for result in remaining {
+        pages.push(result?);
+    }
+    Ok(merge_unique(pages))
+}
+
+/// Fetches all pages of one Flathub collection and emits [`FlathubEvent::AppsLoaded`].
 pub fn stream_collection(collection: FlathubCollection) -> impl Stream<Item = FlathubEvent> {
     stream::channel(8, async move |mut output| {
         let result = fetch_collection(collection).await;
@@ -121,7 +212,7 @@ pub fn stream_collection(collection: FlathubCollection) -> impl Stream<Item = Fl
     })
 }
 
-/// Searches Flathub apps and emits [`FlathubEvent::SearchDone`].
+/// Searches the full Flathub catalog and emits [`FlathubEvent::SearchDone`].
 pub fn stream_search(query: String) -> impl Stream<Item = FlathubEvent> {
     stream::channel(8, async move |mut output| {
         let result = fetch_search(query).await;
@@ -216,7 +307,7 @@ mod tests {
           ]
         }"#;
 
-        let parsed = parse_flathub_apps(sample).expect("valid Flathub JSON");
+        let (parsed, _) = parse_flathub_page(sample).expect("valid Flathub JSON");
         assert_eq!(parsed.len(), 2);
         assert_eq!(
             parsed[0],
@@ -234,9 +325,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_total_pages_from_flathub_response() {
+        let sample = r#"{ "hits": [], "totalPages": 14 }"#;
+        let (apps, total_pages) = parse_flathub_page(sample).expect("valid Flathub JSON");
+        assert!(apps.is_empty());
+        assert_eq!(total_pages, 14);
+
+        let (_, missing) = parse_flathub_page("{}").expect("missing totalPages defaults to 0");
+        assert_eq!(missing, 0);
+    }
+
+    #[test]
+    fn merges_pages_and_deduplicates_app_ids() {
+        let make = |id: &str| FlathubApp {
+            app_id: id.to_string(),
+            name: id.to_string(),
+            summary: String::new(),
+            icon: String::new(),
+        };
+        let merged = merge_unique(vec![
+            vec![make("org.example.A"), make("org.example.B")],
+            vec![make("org.example.B"), make("org.example.C")],
+        ]);
+        let ids: Vec<&str> = merged.iter().map(|app| app.app_id.as_str()).collect();
+        assert_eq!(ids, ["org.example.A", "org.example.B", "org.example.C"]);
+    }
+
+    #[test]
     fn rejects_invalid_flathub_json() {
-        assert!(parse_flathub_apps("not json").is_err());
-        let empty = parse_flathub_apps("{}").expect("missing hits defaults to empty");
+        assert!(parse_flathub_page("not json").is_err());
+        let (empty, _) = parse_flathub_page("{}").expect("missing hits defaults to empty");
         assert!(empty.is_empty());
     }
 
