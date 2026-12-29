@@ -79,14 +79,64 @@ pub fn search_spec(query: &str) -> CommandSpec {
     )
 }
 
-/// Returns the `CommandSpec` for installing a Flatpak from the first available remote.
-pub fn install_spec(app_id: &str, remotes: &str) -> CommandSpec {
-    let remote = remotes
+fn primary_remote(remotes: &str) -> &str {
+    remotes
         .split(',')
         .map(str::trim)
         .find(|remote| !remote.is_empty())
-        .unwrap_or("flathub");
-    CommandSpec::new("flatpak", ["install", "-y", remote, app_id])
+        .unwrap_or("flathub")
+}
+
+fn remote_listed_and_enabled(output: &str, remote: &str) -> bool {
+    output.lines().any(|line| {
+        let mut cols = line.split('\t').map(str::trim);
+        let name = cols.next().unwrap_or("");
+        let options = cols.next().unwrap_or("");
+        name == remote && !options.split(',').any(|opt| opt.trim() == "disabled")
+    })
+}
+
+/// Finds the installation (`--system` or `--user`) that provides an enabled
+/// remote named `remote`, preferring the system installation.
+///
+/// Flatpak refuses to resolve a remote by name when it exists in more than one
+/// installation (a common setup when Flathub was added for both system and
+/// user), so install commands must pass an explicit installation flag.
+async fn resolve_remote_installation(remote: &str) -> Result<&'static str, String> {
+    for flag in ["--system", "--user"] {
+        let output = Command::new("flatpak")
+            .args([flag, "remotes", "--show-disabled", "--columns=name,options"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|err| format!("Failed to run flatpak: {err}"))?;
+        if output.status.success()
+            && remote_listed_and_enabled(&String::from_utf8_lossy(&output.stdout), remote)
+        {
+            return Ok(flag);
+        }
+    }
+    Err(format!(
+        "Flatpak remote `{remote}` is not configured or is disabled. Add or enable it in the Repositories tab."
+    ))
+}
+
+/// Returns the `CommandSpec` for installing a Flatpak from the first available remote.
+pub fn install_spec(app_id: &str, remotes: &str, installation: Option<&str>) -> CommandSpec {
+    let remote = primary_remote(remotes);
+    let mut args = vec!["install".to_string(), "-y".to_string()];
+    if let Some(flag) = installation {
+        args.push(flag.to_string());
+    }
+    args.push(remote.to_string());
+    args.push(app_id.to_string());
+    CommandSpec::new("flatpak", args)
+}
+
+async fn resolve_install_spec(app_id: &str, remotes: &str) -> Result<CommandSpec, String> {
+    let remote = primary_remote(remotes);
+    let installation = resolve_remote_installation(remote).await?;
+    Ok(install_spec(app_id, remotes, Some(installation)))
 }
 
 /// Returns the `CommandSpec` for uninstalling a Flatpak.
@@ -95,18 +145,31 @@ pub fn uninstall_spec(app_id: &str) -> CommandSpec {
 }
 
 /// Returns the `CommandSpec` for reinstalling a Flatpak from its origin.
-pub fn reinstall_spec(app_id: &str, origin: &str) -> CommandSpec {
+pub fn reinstall_spec(app_id: &str, origin: &str, installation: Option<&str>) -> CommandSpec {
     let mut args = vec![
         "install".to_string(),
         "--reinstall".to_string(),
         "-y".to_string(),
     ];
+    if let Some(flag) = installation {
+        args.push(flag.to_string());
+    }
     let origin = origin.trim();
     if !origin.is_empty() {
         args.push(origin.to_string());
     }
     args.push(app_id.to_string());
     CommandSpec::new("flatpak", args)
+}
+
+async fn resolve_reinstall_spec(app_id: &str, origin: &str) -> Result<CommandSpec, String> {
+    let origin = origin.trim();
+    if origin.is_empty() {
+        return Ok(reinstall_spec(app_id, origin, None));
+    }
+    let remote = primary_remote(origin);
+    let installation = resolve_remote_installation(remote).await?;
+    Ok(reinstall_spec(app_id, origin, Some(installation)))
 }
 
 /// Returns the `CommandSpec` for removing unused Flatpak runtimes.
@@ -584,25 +647,37 @@ pub fn stream_search(query: String, logs_enabled: bool) -> impl Stream<Item = Fl
     })
 }
 
+async fn run_mutation(
+    spec: Result<CommandSpec, String>,
+    filter: FlatpakFilter,
+    logs_enabled: bool,
+    output: &mut Sender<FlatpakEvent>,
+) {
+    let result = match spec {
+        Ok(spec) => run_command_streaming(spec, logs_enabled, output)
+            .await
+            .map(|_| ()),
+        Err(err) => Err(err),
+    };
+    let _ = output
+        .send(FlatpakEvent::OperationFinished(result))
+        .await;
+    // Always refresh the installed lists after a mutating operation.
+    let other = match filter {
+        FlatpakFilter::Apps => FlatpakFilter::Runtimes,
+        FlatpakFilter::Runtimes => FlatpakFilter::Apps,
+    };
+    emit_installed(filter, logs_enabled, output).await;
+    emit_installed(other, logs_enabled, output).await;
+}
+
 fn mutation_stream(
     spec: CommandSpec,
     filter: FlatpakFilter,
     logs_enabled: bool,
 ) -> impl Stream<Item = FlatpakEvent> {
     stream::channel(64, async move |mut output| {
-        let result = run_command_streaming(spec, logs_enabled, &mut output)
-            .await
-            .map(|_| ());
-        let _ = output
-            .send(FlatpakEvent::OperationFinished(result))
-            .await;
-        // Always refresh the installed lists after a mutating operation.
-        let other = match filter {
-            FlatpakFilter::Apps => FlatpakFilter::Runtimes,
-            FlatpakFilter::Runtimes => FlatpakFilter::Apps,
-        };
-        emit_installed(filter, logs_enabled, &mut output).await;
-        emit_installed(other, logs_enabled, &mut output).await;
+        run_mutation(Ok(spec), filter, logs_enabled, &mut output).await;
     })
 }
 
@@ -613,11 +688,10 @@ pub fn stream_install(
     filter: FlatpakFilter,
     logs_enabled: bool,
 ) -> impl Stream<Item = FlatpakEvent> {
-    mutation_stream(
-        install_spec(&app_id, &remotes),
-        filter,
-        logs_enabled,
-    )
+    stream::channel(64, async move |mut output| {
+        let spec = resolve_install_spec(&app_id, &remotes).await;
+        run_mutation(spec, filter, logs_enabled, &mut output).await;
+    })
 }
 
 /// Uninstalls a Flatpak app, then refreshes the installed list.
@@ -636,7 +710,10 @@ pub fn stream_reinstall(
     filter: FlatpakFilter,
     logs_enabled: bool,
 ) -> impl Stream<Item = FlatpakEvent> {
-    mutation_stream(reinstall_spec(&app_id, &origin), filter, logs_enabled)
+    stream::channel(64, async move |mut output| {
+        let spec = resolve_reinstall_spec(&app_id, &origin).await;
+        run_mutation(spec, filter, logs_enabled, &mut output).await;
+    })
 }
 
 /// Removes unused Flatpak runtimes, then refreshes the installed list.
@@ -796,5 +873,37 @@ mod tests {
         assert!(parse_search_results("No matches found").is_empty());
         assert!(parse_search_results("No matches found\n").is_empty());
         assert!(parse_search_results("").is_empty());
+    }
+
+    #[test]
+    fn detects_enabled_remote_in_listing() {
+        let output = "fedora\toci\nflathub\t\nflathub-beta\tdisabled\n";
+        assert!(remote_listed_and_enabled(output, "flathub"));
+        assert!(!remote_listed_and_enabled(output, "flathub-beta"));
+        assert!(!remote_listed_and_enabled(output, "missing"));
+    }
+
+    #[test]
+    fn install_spec_includes_explicit_installation() {
+        let spec = install_spec("org.mozilla.firefox", "flathub", Some("--system"));
+        assert_eq!(
+            spec.args,
+            ["install", "-y", "--system", "flathub", "org.mozilla.firefox"]
+        );
+
+        let spec = install_spec("org.mozilla.firefox", "beta,flathub", Some("--user"));
+        assert_eq!(
+            spec.args,
+            ["install", "-y", "--user", "beta", "org.mozilla.firefox"]
+        );
+    }
+
+    #[test]
+    fn reinstall_spec_includes_explicit_installation() {
+        let spec = reinstall_spec("org.mozilla.firefox", "flathub", Some("--system"));
+        assert_eq!(
+            spec.args,
+            ["install", "--reinstall", "-y", "--system", "flathub", "org.mozilla.firefox"]
+        );
     }
 }

@@ -1261,15 +1261,22 @@ impl App {
                 Task::none()
             }
             FlatpakEvent::OperationFinished(result) => {
+                let was_flathub = self.flathub_state.operation_running;
                 self.flatpak_state.operation_running = false;
                 self.flathub_state.operation_running = false;
                 self.activity_label = None;
                 match result {
                     Ok(()) => {
                         self.flatpak_state.error_message = None;
+                        if was_flathub {
+                            self.flathub_state.error_message = None;
+                        }
                     }
                     Err(err) => {
-                        self.flatpak_state.error_message = Some(err);
+                        self.flatpak_state.error_message = Some(err.clone());
+                        if was_flathub {
+                            self.flathub_state.error_message = Some(err);
+                        }
                     }
                 }
                 Task::none()

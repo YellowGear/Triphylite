@@ -1,6 +1,6 @@
 [package]
 name = "triphylite"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Fast, local-first Linux download manager and Fedora software & system manager"
 license = "MIT"

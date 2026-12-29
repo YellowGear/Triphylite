@@ -24,4 +24,4 @@ echo
 echo "RPM built successfully:"
 ls -lh target/generate-rpm/*.rpm
 echo
-echo "Install with: sudo dnf install ./target/generate-rpm/triphylite-*.rpm"
+echo "Install with: sudo dnf install ~/triphylite/target/generate-rpm/triphylite-*.rpm"
